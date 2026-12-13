@@ -66,6 +66,7 @@ export const api = {
 
       const xhr = new XMLHttpRequest();
       xhr.open('POST', `${API_BASE}/videos/upload`);
+      xhr.timeout = 0; // Allow multi-hour 30 GB stream uploads without browser timeout
 
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable) {

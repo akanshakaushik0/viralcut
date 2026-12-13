@@ -224,7 +224,7 @@ async def upload_video(
     try:
         with open(dest_path, "wb") as out:
             while True:
-                chunk = await file.read(1024 * 1024 * 4)
+                chunk = await file.read(1024 * 1024 * 8)
                 if not chunk:
                     break
                 if not first_chunk:

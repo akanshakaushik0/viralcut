@@ -154,11 +154,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ settings, onRefresh 
             </div>
             <p className="mt-2 text-xs text-slate-400">
               Max upload size:{' '}
-              {(settings?.max_upload_size_mb ?? 10240) >= 1024
-                ? `${((settings?.max_upload_size_mb ?? 10240) / 1024).toFixed(
-                    (settings?.max_upload_size_mb ?? 10240) % 1024 === 0 ? 0 : 1
-                  )} GB (${settings?.max_upload_size_mb ?? 10240} MB)`
-                : `${settings?.max_upload_size_mb ?? 10240} MB`}{' '}
+              {(settings?.max_upload_size_mb ?? 30720) >= 1024
+                ? `${((settings?.max_upload_size_mb ?? 30720) / 1024).toFixed(
+                    (settings?.max_upload_size_mb ?? 30720) % 1024 === 0 ? 0 : 1
+                  )} GB (${settings?.max_upload_size_mb ?? 30720} MB)`
+                : `${settings?.max_upload_size_mb ?? 30720} MB`}{' '}
               • Adjustable via <code className="text-fuchsia-300">MAX_UPLOAD_SIZE_MB</code> in <code className="text-slate-300">backend/.env</code>
             </p>
           </div>
