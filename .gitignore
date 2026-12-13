@@ -1,0 +1,31 @@
+# Secrets & Environment Variables (keep .env.example!)
+.env
+backend/.env
+frontend/.env
+*.env.local
+
+# Python / Backend
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+backend/.venv/
+.pytest_cache/
+*.egg-info/
+
+# Frontend / Node
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+*.tsbuildinfo
+
+# Runtime Video Storage & Temp Media (keep directory clean on GitHub)
+backend/storage/
+storage/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
