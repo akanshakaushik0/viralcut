@@ -36,6 +36,14 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
   const [importingUrl, setImportingUrl] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const formatLimitLabel = (mb: number) =>
+    mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB (${mb} MB)` : `${mb} MB`;
+
+  const formatFileSize = (bytes: number) => {
+    const mb = bytes / (1024 * 1024);
+    return mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(2)} MB`;
+  };
+
   const validateFile = (file: File): string | null => {
     const dotIdx = file.name.lastIndexOf('.');
     const ext = dotIdx >= 0 ? file.name.slice(dotIdx).toLowerCase() : '';
@@ -44,7 +52,7 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
     }
     const maxBytes = maxUploadSizeMb * 1024 * 1024;
     if (file.size > maxBytes) {
-      return `File size (${(file.size / (1024 * 1024)).toFixed(1)} MB) exceeds limit of ${maxUploadSizeMb} MB.`;
+      return `File size (${formatFileSize(file.size)}) exceeds limit of ${formatLimitLabel(maxUploadSizeMb)}.`;
     }
     if (file.size < 1024) {
       return 'File is too small to be a valid video.';
@@ -234,7 +242,7 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
                   {selectedFile.name}
                 </p>
                 <p className="text-xs text-slate-400">
-                  {(selectedFile.size / (1024 * 1024)).toFixed(2)} MB • Click to change file
+                  {formatFileSize(selectedFile.size)} • Click to change file
                 </p>
               </div>
             ) : (
@@ -244,7 +252,7 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
                   <span className="text-violet-400 underline underline-offset-2">browse</span>
                 </p>
                 <p className="text-xs text-slate-400">
-                  MP4, MOV, WebM, MKV, AVI up to {maxUploadSizeMb} MB
+                  MP4, MOV, WebM, MKV, AVI up to {formatLimitLabel(maxUploadSizeMb)}
                 </p>
               </div>
             )}

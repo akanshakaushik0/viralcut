@@ -133,10 +133,28 @@ Return ONLY valid JSON:
 
 
 def _format_transcript_for_llm(segments: List[TranscriptSegment]) -> str:
-    # Compact timestamps keep token count low so Gemini responds in a few seconds
-    lines = []
+    """Format timestamped transcript compactly; merge long livestreams into ~25s blocks."""
+    if len(segments) <= 400:
+        return "\n".join(f"[{seg.start:.1f}s-{seg.end:.1f}s] {seg.text}" for seg in segments)
+
+    lines: List[str] = []
+    block_start: Optional[float] = None
+    block_end = 0.0
+    block_texts: List[str] = []
     for seg in segments:
-        lines.append(f"[{seg.start:.1f}s-{seg.end:.1f}s] {seg.text}")
+        txt = (seg.text or "").strip()
+        if not txt:
+            continue
+        if block_start is None:
+            block_start = seg.start
+        block_end = seg.end
+        block_texts.append(txt)
+        if (block_end - block_start) >= 25.0 or len(block_texts) >= 6:
+            lines.append(f"[{block_start:.1f}s-{block_end:.1f}s] {' '.join(block_texts)}")
+            block_start = None
+            block_texts = []
+    if block_start is not None and block_texts:
+        lines.append(f"[{block_start:.1f}s-{block_end:.1f}s] {' '.join(block_texts)}")
     return "\n".join(lines)
 
 

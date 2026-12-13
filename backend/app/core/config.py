@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     youtube_api_key: str = ""
 
     # Upload & processing limits
-    max_upload_size_mb: int = 500
+    max_upload_size_mb: int = 10240  # 10 GB default for long YouTube streams
     min_free_disk_mb: int = 500
     temp_file_ttl_hours: int = 24
     target_clips_min: int = 5

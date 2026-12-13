@@ -291,7 +291,7 @@ export function App() {
           <DashboardView
             stats={dashboard}
             loading={loadingDashboard}
-            maxUploadSizeMb={settings?.max_upload_size_mb ?? 500}
+            maxUploadSizeMb={settings?.max_upload_size_mb ?? 10240}
             onProjectCreated={handleProjectCreated}
             onOpenProject={handleOpenProject}
             onDeleteProject={handleDeleteProject}
