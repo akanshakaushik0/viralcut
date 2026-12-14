@@ -5,9 +5,11 @@ import {
   FileVideo,
   Globe,
   Link2,
+  Music,
   ShieldCheck,
   Sparkles,
   UploadCloud,
+  X,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type { ProjectRecord } from '../types';
@@ -24,8 +26,10 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
   onProjectCreated,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedAudioFile, setSelectedAudioFile] = useState<File | null>(null);
   const [projectName, setProjectName] = useState('');
   const [language, setLanguage] = useState<'auto' | 'en' | 'hi'>('auto');
   const [targetClips, setTargetClips] = useState<number>(6);
@@ -90,10 +94,12 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
           language,
           targetClips,
           autoCopyrightSafe,
+          audioFile: selectedAudioFile,
         },
         (pct) => setUploadProgress(pct)
       );
       setSelectedFile(null);
+      setSelectedAudioFile(null);
       setProjectName('');
       setUploadProgress(null);
       onProjectCreated(project);
@@ -256,6 +262,47 @@ export const UploadPanel: React.FC<UploadPanelProps> = ({
                 </p>
               </div>
             )}
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.02] px-3 py-2 text-xs">
+            <input
+              ref={audioInputRef}
+              type="file"
+              accept=".mp3,.wav,.m4a,.aac,.ogg,.flac,.webm,.opus"
+              className="hidden"
+              onChange={(e) => setSelectedAudioFile(e.target.files?.[0] || null)}
+            />
+            <div className="flex items-center gap-2 text-slate-300">
+              <Music className="h-3.5 w-3.5 text-violet-400 shrink-0" />
+              {selectedAudioFile ? (
+                <span className="text-emerald-300 font-medium">
+                  Audio attached: {selectedAudioFile.name} ({formatFileSize(selectedAudioFile.size)})
+                </span>
+              ) : (
+                <span className="text-slate-400">
+                  Video-only file (e.g. <code className="text-slate-300">.f399.mp4</code>)? Attach separate audio (optional) — or generate directly with AI visual mode.
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {selectedAudioFile && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedAudioFile(null)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-slate-300 hover:bg-white/10 cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                  Clear
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => audioInputRef.current?.click()}
+                className="rounded-lg border border-violet-500/35 bg-violet-500/15 px-2.5 py-1 text-[11px] font-medium text-violet-200 hover:bg-violet-500/25 cursor-pointer"
+              >
+                {selectedAudioFile ? 'Change Audio' : 'Attach Audio'}
+              </button>
+            </div>
           </div>
 
           <div className="mt-3 flex flex-col sm:flex-row gap-2.5">

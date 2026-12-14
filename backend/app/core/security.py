@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from app.core.exceptions import InvalidVideoError, UnauthorizedSourceError
 
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
+ALLOWED_AUDIO_EXTENSIONS = {".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac", ".webm", ".opus"}
 ALLOWED_VIDEO_MIME_PREFIXES = ("video/", "application/octet-stream")
 
 _SAFE_FILENAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")
@@ -30,6 +31,16 @@ def validate_video_extension(filename: str) -> str:
         allowed = ", ".join(sorted(ALLOWED_VIDEO_EXTENSIONS))
         raise InvalidVideoError(
             f"Unsupported video format '{ext or 'unknown'}'. Supported formats: {allowed}."
+        )
+    return ext
+
+
+def validate_audio_extension(filename: str) -> str:
+    ext = Path(filename or "").suffix.lower()
+    if ext not in ALLOWED_AUDIO_EXTENSIONS:
+        allowed = ", ".join(sorted(ALLOWED_AUDIO_EXTENSIONS))
+        raise InvalidVideoError(
+            f"Unsupported audio format '{ext or 'unknown'}'. Supported formats: {allowed}."
         )
     return ext
 

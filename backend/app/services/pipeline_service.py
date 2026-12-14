@@ -90,7 +90,19 @@ class PipelineService:
                     len(segments),
                     project_id,
                 )
-            else:
+                self._update_stage(
+                    project,
+                    ProcessingStage.ANALYZING_HIGHLIGHTS,
+                    55,
+                    f"Analyzing transcript with {ai_provider.provider_name.title()} AI to find {project.target_clips} viral moments...",
+                )
+                highlights = ai_provider.detect_highlights(
+                    segments=segments,
+                    video_duration=project.video_info.duration,
+                    target_clips=project.target_clips,
+                    language=detected_lang,
+                )
+            elif project.video_info.has_audio:
                 # Step 1: Extract audio
                 self._update_stage(
                     project,
@@ -114,19 +126,46 @@ class PipelineService:
                 project.full_transcript_text = full_text
                 self.storage.save_project(project)
 
-            # Step 3: Analyze transcript with Gemini AI
-            self._update_stage(
-                project,
-                ProcessingStage.ANALYZING_HIGHLIGHTS,
-                55,
-                f"Analyzing transcript with {ai_provider.provider_name.title()} AI to find {project.target_clips} viral moments...",
-            )
-            highlights = ai_provider.detect_highlights(
-                segments=segments,
-                video_duration=project.video_info.duration,
-                target_clips=project.target_clips,
-                language=detected_lang,
-            )
+                # Step 3: Analyze transcript with Gemini AI
+                self._update_stage(
+                    project,
+                    ProcessingStage.ANALYZING_HIGHLIGHTS,
+                    55,
+                    f"Analyzing transcript with {ai_provider.provider_name.title()} AI to find {project.target_clips} viral moments...",
+                )
+                highlights = ai_provider.detect_highlights(
+                    segments=segments,
+                    video_duration=project.video_info.duration,
+                    target_clips=project.target_clips,
+                    language=detected_lang,
+                )
+            else:
+                # Video-only / silent file (e.g. .f399.mp4): use visual motion analysis + AI highlights
+                segments = []
+                detected_lang = "en" if project.language == "auto" else project.language
+                project.transcript = []
+                project.detected_language = detected_lang
+                project.full_transcript_text = ""
+                self.storage.save_project(project)
+
+                self._update_stage(
+                    project,
+                    ProcessingStage.ANALYZING_HIGHLIGHTS,
+                    55,
+                    f"No audio track detected — scanning visual action scenes with {ai_provider.provider_name.title()} AI...",
+                )
+                candidate_windows = self.ffmpeg.detect_visual_activity_windows(
+                    video_path=video_path,
+                    video_duration=project.video_info.duration,
+                    target_clips=project.target_clips,
+                )
+                highlights = ai_provider.detect_visual_highlights(
+                    video_title=project.name,
+                    video_duration=project.video_info.duration,
+                    candidate_windows=candidate_windows,
+                    target_clips=project.target_clips,
+                    language=detected_lang,
+                )
 
             # Step 4: Detect static corner watermarks once and generate 9:16 vertical clips
             from app.services.ffmpeg_service import create_hook_banner_png, detect_corner_watermarks
@@ -207,6 +246,7 @@ class PipelineService:
                         split_right_x=right_x,
                         micro_zoom=True,
                         include_bgm=not project.auto_copyright_safe,
+                        has_audio=project.video_info.has_audio,
                     )
                 finally:
                     if hook_png is not None:
@@ -457,6 +497,7 @@ class PipelineService:
                 music_preset=clip.music_preset,
                 music_volume=clip.music_volume,
                 custom_music_path=self._resolve_custom_music_path(clip),
+                has_audio=project.video_info.has_audio,
             )
             clip.video_filename = new_filename
             if old_filename and old_filename != new_filename:

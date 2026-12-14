@@ -6,7 +6,7 @@ import uuid
 import zipfile
 from email.utils import formatdate
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
@@ -21,6 +21,7 @@ from app.core.exceptions import (
 from app.core.security import (
     safe_resolve_child,
     sanitize_filename,
+    validate_audio_extension,
     validate_video_extension,
     validate_video_magic_bytes,
 )
@@ -203,6 +204,7 @@ def delete_all_projects():
 @router.post("/videos/upload", response_model=ProjectRecord)
 async def upload_video(
     file: UploadFile = File(...),
+    audio_file: Optional[UploadFile] = File(default=None),
     project_name: str = Form(default=""),
     language: str = Form(default="auto"),
     target_clips: int = Form(default=6),
@@ -221,6 +223,7 @@ async def upload_video(
 
     total_bytes = 0
     first_chunk = b""
+    temp_audio_path: Optional[Path] = None
     try:
         with open(dest_path, "wb") as out:
             while True:
@@ -238,17 +241,40 @@ async def upload_video(
 
         validate_video_magic_bytes(first_chunk, ext)
         ffmpeg = FFmpegService()
+
+        if audio_file is not None and audio_file.filename:
+            audio_ext = validate_audio_extension(audio_file.filename)
+            temp_audio_path = settings.temp_dir / f"up_audio_{uuid.uuid4().hex}{audio_ext}"
+            temp_audio_path.parent.mkdir(parents=True, exist_ok=True)
+            audio_bytes = 0
+            with open(temp_audio_path, "wb") as aout:
+                while True:
+                    achunk = await audio_file.read(1024 * 1024 * 4)
+                    if not achunk:
+                        break
+                    audio_bytes += len(achunk)
+                    if total_bytes + audio_bytes > settings.max_upload_bytes:
+                        raise FileTooLargeError(
+                            f"Combined video + audio upload exceeds maximum size of {settings.max_upload_size_mb} MB."
+                        )
+                    aout.write(achunk)
+
+            merged_path = dest_path if dest_path.suffix.lower() == ".mp4" else dest_path.with_suffix(".mp4")
+            ffmpeg.mux_video_and_audio(dest_path, temp_audio_path, merged_path)
+            if merged_path != dest_path:
+                dest_path.unlink(missing_ok=True)
+                dest_path = merged_path
+
         video_info = ffmpeg.probe_video(dest_path, original_name=original_name)
-        if not video_info.has_audio:
-            raise InvalidVideoError(
-                "Uploaded video does not contain an audio track. Speech is required for AI transcription."
-            )
     except ViralCutError:
         dest_path.unlink(missing_ok=True)
         raise
     except Exception as exc:
         dest_path.unlink(missing_ok=True)
         raise InvalidVideoError(f"Failed to process uploaded video: {exc}") from exc
+    finally:
+        if temp_audio_path is not None:
+            temp_audio_path.unlink(missing_ok=True)
 
     clamped_clips = max(1, min(settings.target_clips_max, target_clips))
     project = ProjectRecord(
@@ -260,7 +286,11 @@ async def upload_video(
         auto_copyright_safe=auto_copyright_safe,
         stage=ProcessingStage.QUEUED,
         progress=5,
-        status_message="Upload validated. Queued for AI processing...",
+        status_message=(
+            "Upload validated. Queued for AI processing..."
+            if video_info.has_audio
+            else "Video-only upload validated. Queued for AI visual scene analysis..."
+        ),
         video_info=video_info,
     )
     storage.save_project(project)
@@ -281,8 +311,6 @@ def import_video_url(payload: URLImportRequest):
     dest_path, safe_name = importer.import_from_url(payload.url, settings.uploads_dir)
     try:
         video_info = FFmpegService().probe_video(dest_path, original_name=safe_name)
-        if not video_info.has_audio:
-            raise InvalidVideoError("Imported video has no audio track for speech transcription.")
     except ViralCutError:
         dest_path.unlink(missing_ok=True)
         raise

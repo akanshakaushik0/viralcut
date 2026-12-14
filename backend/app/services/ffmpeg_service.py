@@ -6,7 +6,7 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import imageio_ffmpeg
@@ -310,7 +310,14 @@ class FFmpegService:
             cap.release()
 
         cmd = [self.ffmpeg_exe, "-hide_banner", "-i", str(video_path)]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         stderr = proc.stderr or ""
         has_audio = "Audio:" in stderr
 
@@ -336,6 +343,133 @@ class FFmpegService:
             has_audio=has_audio,
         )
 
+    def has_audio_stream(self, video_path: Path) -> bool:
+        """Return True if the media file contains at least one audio stream."""
+        cmd = [self.ffmpeg_exe, "-hide_banner", "-i", str(video_path)]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        return "Audio:" in (proc.stderr or "")
+
+    def mux_video_and_audio(self, video_path: Path, audio_path: Path, output_mp4: Path) -> Path:
+        """Combine a video-only file and a separate audio file losslessly into an MP4."""
+        output_mp4.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = output_mp4.with_name(f"{output_mp4.stem}.mux{output_mp4.suffix}")
+        cmd = [
+            self.ffmpeg_exe,
+            "-y",
+            "-i",
+            str(video_path.resolve()),
+            "-i",
+            str(audio_path.resolve()),
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-shortest",
+            "-movflags",
+            "+faststart",
+            str(tmp_out.resolve()),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size < 1000:
+                raise InvalidVideoError(
+                    "Failed to merge separate audio track with video file.",
+                    detail=(proc.stderr or "")[-600:],
+                )
+            os.replace(tmp_out, output_mp4)
+            return output_mp4
+        finally:
+            tmp_out.unlink(missing_ok=True)
+
+    def detect_visual_activity_windows(
+        self,
+        video_path: Path,
+        video_duration: float,
+        target_clips: int = 6,
+    ) -> List[Dict[str, float]]:
+        """
+        Fast-sample evenly spaced frames across a silent/video-only file to rank
+        high-motion / high-scene-change candidate intervals for Shorts generation.
+        """
+        clip_len = min(45.0, max(12.0, video_duration / max(1, target_clips)))
+        if video_duration <= clip_len + 2.0:
+            return [{"start_time": 0.0, "end_time": round(video_duration, 2), "activity_score": 1.0}]
+
+        sample_count = max(16, min(90, int(video_duration / 2.5)))
+        cap = cv2.VideoCapture(str(video_path))
+        scores: List[Tuple[float, float]] = []
+        prev_gray = None
+        if cap.isOpened():
+            try:
+                step_t = video_duration / max(1, sample_count)
+                for i in range(sample_count):
+                    ts = min(max(0.0, (i + 0.5) * step_t), max(0.0, video_duration - 0.1))
+                    cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+                    ok, frame = cap.read()
+                    if not ok or frame is None:
+                        continue
+                    small = cv2.resize(frame, (160, 90))
+                    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype("float32")
+                    motion = float(np.mean(np.abs(gray - prev_gray))) if prev_gray is not None else float(np.std(gray) * 0.25)
+                    prev_gray = gray
+                    scores.append((ts, round(motion, 2)))
+            finally:
+                cap.release()
+
+        if not scores:
+            step = max(clip_len, video_duration / max(1, target_clips))
+            windows: List[Dict[str, float]] = []
+            for idx in range(target_clips):
+                st = min(max(0.0, idx * step), max(0.0, video_duration - clip_len))
+                en = min(video_duration, st + clip_len)
+                windows.append({"start_time": round(st, 2), "end_time": round(en, 2), "activity_score": 50.0})
+            return windows
+
+        # Build non-overlapping candidate windows around peak activity timestamps
+        ranked_pts = sorted(scores, key=lambda x: x[1], reverse=True)
+        chosen: List[Dict[str, float]] = []
+        want = max(target_clips * 2, 10)
+        for ts, sc in ranked_pts:
+            st = max(0.0, min(ts - clip_len * 0.35, max(0.0, video_duration - clip_len)))
+            en = min(video_duration, st + clip_len)
+            if any(not (en <= c["start_time"] + 2.0 or st >= c["end_time"] - 2.0) for c in chosen):
+                continue
+            chosen.append({"start_time": round(st, 2), "end_time": round(en, 2), "activity_score": sc})
+            if len(chosen) >= want:
+                break
+
+        # Top up with evenly distributed windows if video had few distinct peaks
+        if len(chosen) < target_clips:
+            stride = max(4.0, (video_duration - clip_len) / max(1, target_clips - 1)) if video_duration > clip_len else 0.0
+            for idx in range(target_clips):
+                st = round(min(idx * stride, max(0.0, video_duration - clip_len)), 2)
+                en = round(min(video_duration, st + clip_len), 2)
+                if not any(not (en <= c["start_time"] + 2.0 or st >= c["end_time"] - 2.0) for c in chosen):
+                    chosen.append({"start_time": st, "end_time": en, "activity_score": 25.0})
+
+        chosen.sort(key=lambda w: w["start_time"])
+        return chosen
+
     def extract_audio(self, video_path: Path, audio_out_path: Path) -> Path:
         """Extract 16kHz mono WAV audio suitable for Whisper transcription."""
         audio_out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -353,7 +487,14 @@ class FFmpegService:
             "1",
             str(audio_out_path),
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         if proc.returncode != 0 or not audio_out_path.exists() or audio_out_path.stat().st_size < 1000:
             err_tail = (proc.stderr or "")[-600:]
             raise FFmpegProcessingError(
@@ -387,6 +528,7 @@ class FFmpegService:
         music_preset: str = "trending_lofi",
         music_volume: float = 0.28,
         custom_music_path: Optional[Path] = None,
+        has_audio: Optional[bool] = None,
     ) -> Path:
         """
         Render a polished 1080x1920 YouTube Short following viral editing rules:
@@ -398,6 +540,7 @@ class FFmpegService:
         duration = max(1.0, end_time - start_time)
         output_clip.parent.mkdir(parents=True, exist_ok=True)
         temp_bgm: Optional[Path] = None
+        src_has_audio = self.has_audio_stream(source_video) if has_audio is None else has_audio
 
         inputs: List[str] = [
             "-ss",
@@ -408,6 +551,21 @@ class FFmpegService:
             str(source_video.resolve()),
         ]
         next_idx = 1
+
+        anull_idx: Optional[int] = None
+        if not src_has_audio:
+            inputs.extend(
+                [
+                    "-f",
+                    "lavfi",
+                    "-t",
+                    f"{duration:.3f}",
+                    "-i",
+                    "anullsrc=channel_layout=stereo:sample_rate=48000",
+                ]
+            )
+            anull_idx = next_idx
+            next_idx += 1
 
         bar_idx: Optional[int] = None
         if show_progress_bar:
@@ -559,7 +717,7 @@ class FFmpegService:
         cur_v = "[vbase]"
 
         # Live voice waveform visualizer in FIT_BLUR mode (below centered video frame)
-        if show_voice_wave and framing_mode == FramingMode.FIT_BLUR:
+        if src_has_audio and show_voice_wave and framing_mode == FramingMode.FIT_BLUR:
             filter_parts.append(
                 "[0:a]asplit=2[awave][aenc];"
                 "[awave]showwaves=s=880x72:mode=cline:colors=0xA855F7|0x3B82F6:rate=24,format=rgba[waves];"
@@ -567,8 +725,10 @@ class FFmpegService:
             )
             cur_v = "[vwave]"
             cur_a = "[aenc]"
-        else:
+        elif src_has_audio:
             cur_a = "[0:a]"
+        else:
+            cur_a = f"[{anull_idx}:a]"
 
         # Animated top progress bar
         if bar_idx is not None:
@@ -591,25 +751,35 @@ class FFmpegService:
             filter_parts.append(f"{cur_v}null[vout]")
 
         # Broadcast voice clarity chain + optional mild background beat
-        if polish_audio:
-            filter_parts.append(
-                f"{cur_a}highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
-                "dynaudnorm=f=150:g=15,aresample=48000,aformat=channel_layouts=stereo[aspeech]"
-            )
-        else:
-            filter_parts.append(f"{cur_a}aresample=48000,aformat=channel_layouts=stereo[aspeech]")
-
-        if bgm_idx is not None:
+        if not src_has_audio and bgm_idx is not None:
             bgm_vol = max(0.0, min(0.65, music_volume))
             fade_end_st = max(0.3, duration - 0.25)
+            silent_bgm_vol = min(0.55, max(0.28, bgm_vol + 0.10))
+            filter_parts.append(f"{cur_a}anullsink")
             filter_parts.append(
-                "[aspeech]asplit=2[sp][sc];"
-                f"[{bgm_idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
-                "[abgm][sc]sidechaincompress=threshold=0.08:ratio=1.8:attack=40:release=300[bg_duck];"
-                f"[sp][bg_duck]amix=inputs=2:duration=first:normalize=0,afade=t=out:st={fade_end_st:.2f}:d=0.25[aout]"
+                f"[{bgm_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
+                f"volume={silent_bgm_vol:.3f},afade=t=out:st={fade_end_st:.2f}:d=0.25[aout]"
             )
         else:
-            filter_parts.append("[aspeech]acopy[aout]")
+            if src_has_audio and polish_audio:
+                filter_parts.append(
+                    f"{cur_a}highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
+                    "dynaudnorm=f=150:g=15,aresample=48000,aformat=channel_layouts=stereo[aspeech]"
+                )
+            else:
+                filter_parts.append(f"{cur_a}aresample=48000,aformat=channel_layouts=stereo[aspeech]")
+
+            if bgm_idx is not None:
+                bgm_vol = max(0.0, min(0.65, music_volume))
+                fade_end_st = max(0.3, duration - 0.25)
+                filter_parts.append(
+                    "[aspeech]asplit=2[sp][sc];"
+                    f"[{bgm_idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
+                    "[abgm][sc]sidechaincompress=threshold=0.08:ratio=1.8:attack=40:release=300[bg_duck];"
+                    f"[sp][bg_duck]amix=inputs=2:duration=first:normalize=0,afade=t=out:st={fade_end_st:.2f}:d=0.25[aout]"
+                )
+            else:
+                filter_parts.append("[aspeech]acopy[aout]")
 
         cmd = [
             self.ffmpeg_exe,
@@ -647,7 +817,15 @@ class FFmpegService:
         cmd_with_tmp = [*cmd[:-1], str(tmp_out.resolve())]
 
         try:
-            proc = subprocess.run(cmd_with_tmp, cwd=cwd, capture_output=True, text=True, check=False)
+            proc = subprocess.run(
+                cmd_with_tmp,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
             if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size < 5000:
                 err_tail = (proc.stderr or "")[-800:]
                 logger.error("FFmpeg clip render failed: %s", err_tail)

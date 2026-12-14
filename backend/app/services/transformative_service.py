@@ -579,6 +579,7 @@ class TransformativeClipService:
                 include_bgm=False,
                 transition_style=clip.transition_style,
                 music_preset="none",
+                has_audio=project.video_info.has_audio,
             )
 
             old_filename = clip.video_filename

@@ -52,12 +52,21 @@ export const api = {
 
   uploadVideoWithProgress(
     file: File,
-    options: { projectName?: string; language: string; targetClips: number; autoCopyrightSafe?: boolean },
+    options: {
+      projectName?: string;
+      language: string;
+      targetClips: number;
+      autoCopyrightSafe?: boolean;
+      audioFile?: File | null;
+    },
     onProgress: (percent: number) => void
   ): Promise<ProjectRecord> {
     return new Promise((resolve, reject) => {
       const formData = new FormData();
       formData.append('file', file);
+      if (options.audioFile) {
+        formData.append('audio_file', options.audioFile);
+      }
       formData.append('project_name', options.projectName || '');
       formData.append('language', options.language);
       formData.append('target_clips', String(options.targetClips));

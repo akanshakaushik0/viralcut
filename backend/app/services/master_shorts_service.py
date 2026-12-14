@@ -279,6 +279,8 @@ class MasterShortsService:
                     framing_mode=FramingMode.FIT_BLUR,
                     crf=12,
                     watermark_boxes=project.video_info.watermark_boxes,
+                    include_bgm=not project.video_info.has_audio,
+                    has_audio=project.video_info.has_audio,
                 )
                 temp_parts.append(part_path)
                 part_durations.append(seg_dur)
@@ -387,12 +389,26 @@ class MasterShortsService:
         ai_provider: BaseAIProvider,
     ) -> Optional[MasterShort]:
         """Generate a 40-55s AI-narrated Summary Short paired with matching visual footage."""
-        if not project.transcript or not project.video_info:
+        if not project.video_info:
+            return None
+
+        source_segments = project.transcript
+        if not source_segments and project.clips:
+            source_segments = [
+                TranscriptSegment(
+                    id=i,
+                    start=c.start_time,
+                    end=c.end_time,
+                    text=f"{c.title}. {c.hook_summary}".strip(),
+                )
+                for i, c in enumerate(project.clips, start=1)
+            ]
+        if not source_segments:
             return None
 
         lang = project.detected_language or project.language or "en"
         plan = ai_provider.generate_summary_plan(
-            segments=project.transcript,
+            segments=source_segments,
             video_duration=project.video_info.duration,
             language=lang,
         )
@@ -436,6 +452,7 @@ class MasterShortsService:
                     framing_mode=FramingMode.FIT_BLUR,
                     show_voice_wave=False,
                     watermark_boxes=project.video_info.watermark_boxes,
+                    has_audio=project.video_info.has_audio,
                 )
                 visual_parts.append(vis_part)
 

@@ -540,3 +540,89 @@ def test_story_studio_animated_character_video(client: TestClient):
     finally:
         del_res = client.delete(f"/api/stories/{story.id}")
         assert del_res.status_code == 200
+
+
+def test_silent_video_and_separate_audio_mux_pipeline(client: TestClient, tmp_path: Path):
+    ffmpeg = resolve_ffmpeg_executable()
+    silent_mp4 = tmp_path / "stream.f399.mp4"
+    separate_wav = tmp_path / "stream.f140.wav"
+
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=6:size=1280x720:rate=24",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(silent_mp4),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6",
+            "-acodec",
+            "pcm_s16le",
+            str(separate_wav),
+        ],
+        capture_output=True,
+        check=True,
+    )
+
+    # 1. Silent video-only upload (like .f399.mp4) should succeed and process cleanly
+    with open(silent_mp4, "rb") as f:
+        up_silent = client.post(
+            "/api/videos/upload",
+            files={"file": ("stream.f399.mp4", f, "video/mp4")},
+            data={"project_name": "Silent Stream Test", "auto_process": "false", "target_clips": "2"},
+        )
+    assert up_silent.status_code == 200, up_silent.text
+    silent_proj = up_silent.json()
+    silent_id = silent_proj["id"]
+    assert silent_proj["video_info"]["has_audio"] is False
+
+    try:
+        from app.services.pipeline_service import PipelineService
+
+        with (
+            patch("app.services.pipeline_service.get_ai_provider", return_value=_FakeAIProvider()),
+            patch("app.services.master_shorts_service.TTSService", return_value=_FakeTTS()),
+        ):
+            completed = PipelineService().run_pipeline(silent_id)
+        assert completed.stage.value == "completed", completed.error_message
+        assert len(completed.clips) >= 1
+        assert len(completed.master_shorts) >= 1
+    finally:
+        assert client.delete(f"/api/projects/{silent_id}").status_code == 200
+
+    # 2. Video-only + separate audio track upload should mux cleanly with has_audio=True
+    with open(silent_mp4, "rb") as vf, open(separate_wav, "rb") as af:
+        up_muxed = client.post(
+            "/api/videos/upload",
+            files={
+                "file": ("stream.f399.mp4", vf, "video/mp4"),
+                "audio_file": ("stream.f140.wav", af, "audio/wav"),
+            },
+            data={"project_name": "Muxed Stream Test", "auto_process": "false"},
+        )
+    assert up_muxed.status_code == 200, up_muxed.text
+    muxed_proj = up_muxed.json()
+    muxed_id = muxed_proj["id"]
+    try:
+        assert muxed_proj["video_info"]["has_audio"] is True
+    finally:
+        assert client.delete(f"/api/projects/{muxed_id}").status_code == 200

@@ -270,6 +270,81 @@ def _extract_json_block(raw_text: str) -> dict:
     return json.loads(cleaned)
 
 
+def _build_visual_highlights_prompt(
+    video_title: str,
+    video_duration: float,
+    candidate_windows: List[dict],
+    target_clips: int,
+    language: str,
+) -> str:
+    windows_txt = "\n".join(
+        f"- Window {i + 1}: {w['start_time']:.2f}s -> {w['end_time']:.2f}s (visual_motion_score={w.get('activity_score', 50)})"
+        for i, w in enumerate(candidate_windows)
+    )
+    return f"""You are an expert YouTube Shorts producer creating {target_clips} engaging 9:16 Shorts from a video that has no spoken audio track (visual/gameplay/silent footage).
+Video Title / Topic: {video_title}
+Total Duration: {video_duration:.1f}s
+Output Language: {language} (If "hi", write natural Hindi/Hinglish titles & hooks; otherwise crisp English.)
+
+CANDIDATE HIGH-ACTION WINDOWS:
+{windows_txt}
+
+TASK:
+Select the best {target_clips} windows (30-50s each when video allows, or matching the candidate windows) and write:
+- Non-clickbait, high-curiosity YouTube Shorts titles tailored to "{video_title}"
+- Short description, 4-5 hashtags (#Shorts, etc.), 3-5 keywords
+- Crisp hook_summary describing the visual highlight
+- viral_score (70-98) and reason_tags (e.g. ["High Action", "Visual Hook", "Story Moment"])
+
+Return ONLY valid JSON matching the highlights schema:
+{{
+  "highlights": [
+    {{
+      "start_time": 12.0,
+      "end_time": 48.0,
+      "viral_score": 90,
+      "reason_tags": ["High Action", "Visual Hook"],
+      "hook_summary": "...",
+      "title": "...",
+      "description": "...",
+      "hashtags": ["#Shorts", "..."],
+      "keywords": ["..."]
+    }}
+  ]
+}}
+"""
+
+
+def _fallback_visual_highlights(
+    video_title: str,
+    video_duration: float,
+    candidate_windows: List[dict],
+    target_clips: int,
+) -> List[HighlightMoment]:
+    clean_title = re.sub(r"\.f\d{2,4}$", "", video_title or "Highlight Video", flags=re.IGNORECASE).strip()
+    base_words = [w for w in re.split(r"[^a-zA-Z0-9]+", clean_title.lower()) if len(w) > 3][:4] or ["shorts", "viral", "highlights"]
+    ranked = sorted(candidate_windows, key=lambda w: w.get("activity_score", 0.0), reverse=True)
+    selected = ranked[: max(1, target_clips)]
+    moments: List[HighlightMoment] = []
+    for idx, win in enumerate(selected, start=1):
+        st = max(0.0, float(win["start_time"]))
+        en = min(video_duration, max(st + 3.0, float(win["end_time"])))
+        moments.append(
+            HighlightMoment(
+                start_time=round(st, 2),
+                end_time=round(en, 2),
+                viral_score=max(76, 94 - idx * 2),
+                reason_tags=["High Motion", "Visual Highlight"],
+                hook_summary=f"Peak visual action segment #{idx} from {clean_title}.",
+                title=f"{clean_title[:58]} — Part {idx}" if len(selected) > 1 else clean_title[:70],
+                description=f"High-action moment #{idx} extracted from {clean_title}.",
+                hashtags=["#Shorts", "#Highlights", "#ViralCutAI"],
+                keywords=base_words,
+            )
+        )
+    return moments
+
+
 class BaseAIProvider(ABC):
     """Modular AI provider interface so Gemini, OpenAI, Claude, or local LLMs can be swapped easily."""
 
@@ -313,6 +388,17 @@ class BaseAIProvider(ABC):
         language: str,
     ) -> ClipCommentaryPlan:
         """Generate transformative intro hook banner and spoken commentary script for a clip."""
+
+    def detect_visual_highlights(
+        self,
+        video_title: str,
+        video_duration: float,
+        candidate_windows: List[dict],
+        target_clips: int,
+        language: str,
+    ) -> List[HighlightMoment]:
+        """Generate engaging clip metadata for silent/no-audio videos from visual motion windows."""
+        return _fallback_visual_highlights(video_title, video_duration, candidate_windows, target_clips)
 
     @abstractmethod
     def health_check(self) -> str:
@@ -471,6 +557,36 @@ class GeminiAIProvider(BaseAIProvider):
         except Exception as exc:
             logger.exception("Gemini highlight analysis failed")
             raise AIAnalysisError(f"Gemini AI analysis failed: {exc}") from exc
+
+    def detect_visual_highlights(
+        self,
+        video_title: str,
+        video_duration: float,
+        candidate_windows: List[dict],
+        target_clips: int,
+        language: str,
+    ) -> List[HighlightMoment]:
+        prompt = _build_visual_highlights_prompt(
+            video_title, video_duration, candidate_windows, target_clips, language
+        )
+        try:
+            response, _ = self._generate_with_fallback(
+                contents=prompt,
+                config=self._json_config(_AIHighlightEnvelope, 0.4),
+            )
+            parsed = _AIHighlightEnvelope.model_validate(_extract_json_block(response.text or ""))
+            valid: List[HighlightMoment] = []
+            for m in parsed.highlights:
+                m.start_time = round(max(0.0, min(m.start_time, max(0.0, video_duration - 3.0))), 2)
+                m.end_time = round(min(video_duration, max(m.start_time + 3.0, m.end_time)), 2)
+                if m.end_time - m.start_time >= 3.0:
+                    valid.append(m)
+            if valid:
+                valid.sort(key=lambda x: x.viral_score, reverse=True)
+                return valid[:target_clips]
+        except Exception as exc:
+            logger.warning("Gemini visual highlight generation fallback triggered: %s", exc)
+        return _fallback_visual_highlights(video_title, video_duration, candidate_windows, target_clips)
 
     def generate_summary_plan(
         self,
@@ -647,6 +763,25 @@ class OpenAIProvider(BaseAIProvider):
             raise
         except Exception as exc:
             raise AIAnalysisError(f"OpenAI highlight analysis failed: {exc}") from exc
+
+    def detect_visual_highlights(
+        self,
+        video_title: str,
+        video_duration: float,
+        candidate_windows: List[dict],
+        target_clips: int,
+        language: str,
+    ) -> List[HighlightMoment]:
+        prompt = _build_visual_highlights_prompt(
+            video_title, video_duration, candidate_windows, target_clips, language
+        )
+        try:
+            parsed = _AIHighlightEnvelope.model_validate(self._chat_json(prompt))
+            if parsed.highlights:
+                return parsed.highlights[:target_clips]
+        except Exception as exc:
+            logger.warning("OpenAI visual highlight generation fallback triggered: %s", exc)
+        return _fallback_visual_highlights(video_title, video_duration, candidate_windows, target_clips)
 
     def generate_summary_plan(
         self,
