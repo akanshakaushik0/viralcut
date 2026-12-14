@@ -275,10 +275,13 @@ def detect_timed_popup_banners(
 
 
 def resolve_ffmpeg_executable() -> str:
-    """Prefer system ffmpeg if installed; fallback to bundled imageio-ffmpeg binary."""
+    """Prefer system/Homebrew ffmpeg (which includes libass) if installed; fallback to imageio-ffmpeg."""
     system_ffmpeg = shutil.which("ffmpeg")
     if system_ffmpeg:
         return system_ffmpeg
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if Path(candidate).exists():
+            return candidate
     bundled = imageio_ffmpeg.get_ffmpeg_exe()
     if bundled and Path(bundled).exists():
         return bundled
@@ -829,6 +832,42 @@ class FFmpegService:
             if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size < 5000:
                 err_tail = (proc.stderr or "")[-800:]
                 logger.error("FFmpeg clip render failed: %s", err_tail)
+                err_low = err_tail.lower()
+                if ass_subtitle_path is not None and (
+                    "no such filter: 'ass'" in err_low
+                    or "filter not found" in err_low
+                    or "error initializing filter 'ass'" in err_low
+                ):
+                    logger.warning("FFmpeg build lacks libass; retrying clip render without burned ASS captions.")
+                    tmp_out.unlink(missing_ok=True)
+                    if temp_bgm is not None:
+                        temp_bgm.unlink(missing_ok=True)
+                    return self.render_vertical_clip(
+                        source_video=source_video,
+                        output_clip=output_clip,
+                        start_time=start_time,
+                        end_time=end_time,
+                        source_width=source_width,
+                        source_height=source_height,
+                        focus_x=focus_x,
+                        ass_subtitle_path=None,
+                        framing_mode=framing_mode,
+                        hook_banner_png=hook_banner_png,
+                        show_voice_wave=show_voice_wave,
+                        show_progress_bar=show_progress_bar,
+                        polish_audio=polish_audio,
+                        crf=crf,
+                        watermark_boxes=watermark_boxes,
+                        split_left_x=split_left_x,
+                        split_right_x=split_right_x,
+                        micro_zoom=micro_zoom,
+                        include_bgm=include_bgm,
+                        transition_style=transition_style,
+                        music_preset=music_preset,
+                        music_volume=music_volume,
+                        custom_music_path=custom_music_path,
+                        has_audio=src_has_audio,
+                    )
                 raise VideoExportError(
                     "FFmpeg failed while rendering the vertical clip.",
                     detail=err_tail,

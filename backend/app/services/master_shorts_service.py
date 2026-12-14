@@ -334,33 +334,39 @@ class MasterShortsService:
             final_filename = f"{project.id}_{master_id}.mp4"
             final_path = self.settings.clips_dir / final_filename
 
-            # Burn unified animated captions onto the compiled video
-            cmd = [
-                self.ffmpeg.ffmpeg_exe,
-                "-y",
-                "-i",
-                str(raw_concat.resolve()),
-                "-vf",
-                f"ass={ass_path.name}",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "fast",
-                "-crf",
-                "17",
-                "-profile:v",
-                "high",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "copy",
-                "-movflags",
-                "+faststart",
-                str(final_path.resolve()),
-            ]
-            proc = subprocess.run(cmd, cwd=str(ass_path.parent), capture_output=True, text=True, check=False)
-            if proc.returncode != 0 or not final_path.exists():
-                raise VideoExportError("Failed burning captions on Full Ready Short.", detail=proc.stderr[-500:])
+            if not combined_segments:
+                import shutil
+
+                final_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(raw_concat, final_path)
+            else:
+                # Burn unified animated captions onto the compiled video
+                cmd = [
+                    self.ffmpeg.ffmpeg_exe,
+                    "-y",
+                    "-i",
+                    str(raw_concat.resolve()),
+                    "-vf",
+                    f"ass={ass_path.name}",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "fast",
+                    "-crf",
+                    "17",
+                    "-profile:v",
+                    "high",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(final_path.resolve()),
+                ]
+                proc = subprocess.run(cmd, cwd=str(ass_path.parent), capture_output=True, text=True, check=False)
+                if proc.returncode != 0 or not final_path.exists():
+                    raise VideoExportError("Failed burning captions on Full Ready Short.", detail=proc.stderr[-500:])
 
             return MasterShort(
                 id=master_id,

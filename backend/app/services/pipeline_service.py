@@ -238,7 +238,7 @@ class PipelineService:
                         source_width=project.video_info.width,
                         source_height=project.video_info.height,
                         focus_x=focus_x,
-                        ass_subtitle_path=ass_path,
+                        ass_subtitle_path=ass_path if clip_segments else None,
                         framing_mode=smart_mode,
                         hook_banner_png=hook_png,
                         watermark_boxes=project.video_info.watermark_boxes,
@@ -332,12 +332,14 @@ class PipelineService:
         except ViralCutError as exc:
             logger.warning("Pipeline domain error for %s: %s", project_id, exc.message)
             self.storage.cleanup_temp_files(project_id=project.id)
+            detail_msg = (exc.detail or "").strip()
+            full_error = f"{exc.message} ({detail_msg[-260:]})" if detail_msg else exc.message
             return self._update_stage(
                 project,
                 ProcessingStage.FAILED,
                 project.progress,
                 "Processing failed",
-                error=exc.message,
+                error=full_error,
             )
         except Exception as exc:
             logger.exception("Unexpected pipeline failure for %s", project_id)
@@ -485,7 +487,7 @@ class PipelineService:
                 source_width=project.video_info.width,
                 source_height=project.video_info.height,
                 focus_x=focus_x,
-                ass_subtitle_path=ass_path,
+                ass_subtitle_path=ass_path if clip.subtitle_segments else None,
                 framing_mode=clip.framing_mode,
                 hook_banner_png=hook_png,
                 watermark_boxes=project.video_info.watermark_boxes,
