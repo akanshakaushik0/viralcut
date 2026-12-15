@@ -67,8 +67,8 @@ class MasterShortsService:
             filter_parts: List[str] = []
             for idx in range(len(segment_paths)):
                 filter_parts.append(
-                    f"[{idx}:v]setsar=1,settb=AVTB[xv{idx}];"
-                    f"[{idx}:a]aresample=48000,aformat=channel_layouts=stereo[xa{idx}]"
+                    f"[{idx}:v]fps=30,setpts=PTS-STARTPTS,setsar=1,settb=AVTB[xv{idx}];"
+                    f"[{idx}:a]asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo[xa{idx}]"
                 )
 
             cur_v = "[xv0]"
@@ -101,9 +101,9 @@ class MasterShortsService:
                 "-c:v",
                 "libx264",
                 "-preset",
-                "fast",
+                "veryfast",
                 "-crf",
-                "17",
+                "20",
                 "-profile:v",
                 "high",
                 "-pix_fmt",
@@ -140,9 +140,9 @@ class MasterShortsService:
                 "-c:v",
                 "libx264",
                 "-preset",
-                "fast",
+                "veryfast",
                 "-crf",
-                "17",
+                "20",
                 "-profile:v",
                 "high",
                 "-pix_fmt",

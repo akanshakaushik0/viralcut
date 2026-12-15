@@ -200,45 +200,35 @@ def detect_timed_popup_banners(
         if w < 480 or h < 360 or dur < 5.0:
             return []
 
-        step_frames = max(1, int(round(fps * 0.5)))
-        start_frame = max(0, int(round(start_time * fps)))
-        end_frame = max(start_frame + 1, int(round(end_time * fps)))
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start_frame)
-
         rx0, rx1 = int(w * 0.20), int(w * 0.80)
         ry0, ry1 = int(h * 0.65), int(h * 0.98)
         morph_k = np.ones((9, 9), np.uint8)
 
         raw_hits: List[Tuple[float, int, int, int, int]] = []
-        frame_idx = start_frame
-        while frame_idx < end_frame:
+        sample_step = max(0.8, dur / 12.0)
+        rel_t = 0.25
+        while rel_t < dur:
+            cap.set(cv2.CAP_PROP_POS_MSEC, (start_time + rel_t) * 1000.0)
             ok, frame = cap.read()
-            if not ok or frame is None:
-                break
-            rel_t = (frame_idx - start_frame) / fps
-            roi = frame[ry0:ry1, rx0:rx1]
-            mask = ((roi[:, :, 0] > 215) & (roi[:, :, 1] > 215) & (roi[:, :, 2] > 215)).astype("uint8") * 255
-            if int(cv2.countNonZero(mask)) > 1500:
-                mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, morph_k)
-                n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(mask)
-                for i in range(1, n_lbl):
-                    bx, by, bw, bh, area = stats[i]
-                    if (
-                        bw >= w * 0.18
-                        and bw <= w * 0.55
-                        and bh >= h * 0.045
-                        and bh <= h * 0.22
-                        and (bw / max(1, bh)) >= 2.5
-                        and (area / max(1, bw * bh)) >= 0.55
-                    ):
-                        raw_hits.append((rel_t, int(rx0 + bx), int(ry0 + by), int(bw), int(bh)))
-                        break
-
-            for _ in range(step_frames - 1):
-                if not cap.grab():
-                    frame_idx = end_frame
-                    break
-            frame_idx += step_frames
+            if ok and frame is not None:
+                roi = frame[ry0:ry1, rx0:rx1]
+                mask = ((roi[:, :, 0] > 215) & (roi[:, :, 1] > 215) & (roi[:, :, 2] > 215)).astype("uint8") * 255
+                if int(cv2.countNonZero(mask)) > 1500:
+                    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, morph_k)
+                    n_lbl, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+                    for i in range(1, n_lbl):
+                        bx, by, bw, bh, area = stats[i]
+                        if (
+                            bw >= w * 0.18
+                            and bw <= w * 0.55
+                            and bh >= h * 0.045
+                            and bh <= h * 0.22
+                            and (bw / max(1, bh)) >= 2.5
+                            and (area / max(1, bw * bh)) >= 0.55
+                        ):
+                            raw_hits.append((rel_t, int(rx0 + bx), int(ry0 + by), int(bw), int(bh)))
+                            break
+            rel_t += sample_step
 
         if not raw_hits:
             return []
@@ -541,7 +531,7 @@ class FFmpegService:
         show_voice_wave: bool = True,
         show_progress_bar: bool = True,
         polish_audio: bool = True,
-        crf: int = 17,
+        crf: int = 20,
         watermark_boxes: Optional[List[List[int]]] = None,
         split_left_x: float = 0.25,
         split_right_x: float = 0.75,
@@ -600,7 +590,7 @@ class FFmpegService:
                     "-f",
                     "lavfi",
                     "-i",
-                    f"color=c=0xA855F7:s=1080x8:r=24:d={duration:.3f}",
+                    f"color=c=0xA855F7:s=1080x8:r=30:d={duration:.3f}",
                 ]
             )
             bar_idx = next_idx
@@ -608,7 +598,9 @@ class FFmpegService:
 
         hook_idx: Optional[int] = None
         if hook_banner_png is not None and hook_banner_png.exists():
-            inputs.extend(["-loop", "1", "-t", f"{duration:.3f}", "-i", str(hook_banner_png.resolve())])
+            inputs.extend(
+                ["-framerate", "30", "-loop", "1", "-t", f"{duration:.3f}", "-i", str(hook_banner_png.resolve())]
+            )
             hook_idx = next_idx
             next_idx += 1
 
@@ -633,9 +625,9 @@ class FFmpegService:
                 logger.debug("Optional BGM synthesis skipped: %s", exc)
                 temp_bgm = None
 
-        filter_parts: List[str] = []
+        filter_parts: List[str] = ["[0:v]fps=30,setpts=PTS-STARTPTS[vpts]"]
 
-        src_v_label = "[0:v]"
+        src_v_label = "[vpts]"
         delogo_ops: List[str] = []
         if allow_delogo:
             valid_wm = [
@@ -659,7 +651,7 @@ class FFmpegService:
                     )
 
         if delogo_ops:
-            filter_parts.append(f"[0:v]{','.join(delogo_ops)}[vclean]")
+            filter_parts.append(f"{src_v_label}{','.join(delogo_ops)}[vclean]")
             src_v_label = "[vclean]"
 
         zoom_expr = "0"
@@ -677,16 +669,17 @@ class FFmpegService:
             if zoom_expr != "0":
                 fg_chain = (
                     f"[fg0]scale=w=max({fg_w}\\,trunc({fg_w}*(1+{zoom_expr})/2)*2):"
-                    f"h=max({fg_h}\\,trunc({fg_h}*(1+{zoom_expr})/2)*2):eval=frame:flags=lanczos,"
+                    f"h=max({fg_h}\\,trunc({fg_h}*(1+{zoom_expr})/2)*2):eval=frame:flags=bilinear,"
                     f"crop={fg_w}:{fg_h}:(iw-{fg_w})/2:(ih-{fg_h})/2,setsar=1[fg]"
                 )
             else:
-                fg_chain = f"[fg0]scale={fg_w}:{fg_h}:flags=lanczos,setsar=1[fg]"
+                fg_chain = f"[fg0]scale={fg_w}:{fg_h}:flags=bilinear,setsar=1[fg]"
 
+            # Blur at 1/4 resolution (270x480) then upscale for ~15x faster CPU rendering
             filter_parts.append(
                 f"{src_v_label}split=2[bg0][fg0];"
-                "[bg0]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,"
-                "gblur=sigma=28,eq=brightness=-0.16:saturation=1.12,setsar=1[bg];"
+                "[bg0]scale=270:480:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=270:480,"
+                "gblur=sigma=7,eq=brightness=-0.16:saturation=1.12,scale=1080:1920:flags=bilinear,setsar=1[bg];"
                 f"{fg_chain};"
                 "[bg][fg]overlay=(W-w)/2:(H-h)/2-50[vbase]"
             )
@@ -707,15 +700,15 @@ class FFmpegService:
 
             pulse_tail = (
                 f"scale=w=max(1080\\,trunc(1080*(1+{zoom_expr})/2)*2):"
-                f"h=max(1920\\,trunc(1920*(1+{zoom_expr})/2)*2):eval=frame:flags=lanczos,"
+                f"h=max(1920\\,trunc(1920*(1+{zoom_expr})/2)*2):eval=frame:flags=bilinear,"
                 "crop=1080:1920:(iw-1080)/2:(ih-1920)/2,setsar=1[vbase]"
                 if zoom_expr != "0"
                 else "setsar=1[vbase]"
             )
             filter_parts.append(
                 f"{src_v_label}split=2[sl][sr];"
-                f"[sl]crop={panel_w}:{panel_h}:{lx}:{py},scale=1080:960:flags=lanczos,setsar=1[ptop];"
-                f"[sr]crop={panel_w}:{panel_h}:{rx}:{py},scale=1080:960:flags=lanczos,setsar=1[pbot];"
+                f"[sl]crop={panel_w}:{panel_h}:{lx}:{py},scale=1080:960:flags=bilinear,setsar=1[ptop];"
+                f"[sr]crop={panel_w}:{panel_h}:{rx}:{py},scale=1080:960:flags=bilinear,setsar=1[pbot];"
                 f"[ptop][pbot]vstack=inputs=2,{pulse_tail}"
             )
         else:
@@ -740,41 +733,45 @@ class FFmpegService:
                 filter_parts.append(
                     f"{src_v_label}crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
                     f"scale=w=max(1080\\,trunc(1080*(1+{zoom_expr})/2)*2):"
-                    f"h=max(1920\\,trunc(1920*(1+{zoom_expr})/2)*2):eval=frame:flags=lanczos,"
+                    f"h=max(1920\\,trunc(1920*(1+{zoom_expr})/2)*2):eval=frame:flags=bilinear,"
                     "crop=1080:1920:(iw-1080)/2:(ih-1920)/2,setsar=1[vbase]"
                 )
             else:
                 filter_parts.append(
                     f"{src_v_label}crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
-                    "scale=1080:1920:flags=lanczos,setsar=1[vbase]"
+                    "scale=1080:1920:flags=bilinear,setsar=1[vbase]"
                 )
 
         cur_v = "[vbase]"
 
-        # Live voice waveform visualizer in FIT_BLUR mode (normalize input audio first)
+        # Live voice waveform visualizer in FIT_BLUR mode (sync audio PTS + 30fps first)
         if src_has_audio and show_voice_wave and framing_mode == FramingMode.FIT_BLUR:
             filter_parts.append(
-                "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[awave][aenc];"
-                "[awave]showwaves=s=880x72:mode=cline:colors=0xA855F7|0x3B82F6:rate=24,format=rgba[waves];"
-                f"{cur_v}[waves]overlay=(W-w)/2:1300:shortest=1[vwave]"
+                "[0:a]asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,"
+                "aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[awave][aenc];"
+                "[awave]showwaves=s=880x72:mode=cline:colors=0xA855F7|0x3B82F6:rate=30,format=rgba[waves];"
+                f"{cur_v}[waves]overlay=(W-w)/2:1300[vwave]"
             )
             cur_v = "[vwave]"
             cur_a = "[aenc]"
+            audio_already_normalized = True
         elif src_has_audio:
             cur_a = "[0:a]"
+            audio_already_normalized = False
         else:
             cur_a = f"[{anull_idx}:a]"
+            audio_already_normalized = False
 
         # Animated top progress bar
         if bar_idx is not None:
             filter_parts.append(
-                f"{cur_v}[{bar_idx}:v]overlay=x=-1080+1080*t/{duration:.3f}:y=0:shortest=1[vbar]"
+                f"{cur_v}[{bar_idx}:v]overlay=x=-1080+1080*t/{duration:.3f}:y=0[vbar]"
             )
             cur_v = "[vbar]"
 
         # Optional top hook banner
         if hook_idx is not None:
-            filter_parts.append(f"{cur_v}[{hook_idx}:v]overlay=0:0:shortest=1[vhook]")
+            filter_parts.append(f"{cur_v}[{hook_idx}:v]overlay=0:0[vhook]")
             cur_v = "[vhook]"
 
         # Optional ASS word-by-word captions (start immediately with no black frame at t=0)
@@ -785,7 +782,7 @@ class FFmpegService:
         else:
             filter_parts.append(f"{cur_v}null[vout]")
 
-        # Broadcast voice clarity chain + optional mild background beat
+        # Broadcast voice clarity chain + optional mild background beat (with exact PTS lock)
         if not src_has_audio and bgm_idx is not None:
             bgm_vol = max(0.0, min(0.65, music_volume))
             fade_end_st = max(0.1, duration - 0.25)
@@ -793,40 +790,32 @@ class FFmpegService:
             silent_bgm_vol = min(0.55, max(0.28, bgm_vol + 0.10))
             filter_parts.append(f"{cur_a}anullsink")
             filter_parts.append(
-                f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"[{bgm_idx}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
                 f"volume={silent_bgm_vol:.3f},afade=t=out:st={fade_end_st:.2f}:d={fade_d:.2f}[aout]"
             )
         else:
+            base_a_norm = (
+                cur_a
+                if audio_already_normalized
+                else f"{cur_a}asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo"
+            )
             if src_has_audio and polish_audio:
                 filter_parts.append(
-                    f"{cur_a}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                    "highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
-                    "dynaudnorm=f=150:g=15,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aspeech]"
+                    f"{base_a_norm},"
+                    "highpass=f=80,acompressor=threshold=-18dB:ratio=2.5:attack=10:release=120[aspeech]"
                 )
+            elif audio_already_normalized:
+                filter_parts.append(f"{cur_a}acopy[aspeech]")
             else:
-                filter_parts.append(
-                    f"{cur_a}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aspeech]"
-                )
+                filter_parts.append(f"{base_a_norm}[aspeech]")
 
             if bgm_idx is not None:
                 bgm_vol = max(0.0, min(0.65, music_volume))
-                fade_end_st = max(0.1, duration - 0.25)
-                fade_d = min(0.25, duration * 0.2)
-                if use_sidechain:
-                    filter_parts.append(
-                        "[aspeech]asplit=2[sp][sc];"
-                        f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
-                        "[abgm][sc]sidechaincompress=threshold=0.08:ratio=1.8:attack=40:release=300,"
-                        "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[bg_duck];"
-                        f"[sp][bg_duck]amix=inputs=2:duration=first:normalize=0,afade=t=out:st={fade_end_st:.2f}:d={fade_d:.2f}[aout]"
-                    )
-                else:
-                    # Universally compatible mix without sidechaincompress/normalize=0
-                    simple_bgm = min(0.35, max(0.12, bgm_vol * 0.55))
-                    filter_parts.append(
-                        f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={simple_bgm:.3f}[abgm];"
-                        "[aspeech][abgm]amix=inputs=2:duration=first[aout]"
-                    )
+                simple_bgm = min(0.32, max(0.12, bgm_vol * 0.55))
+                filter_parts.append(
+                    f"[{bgm_idx}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={simple_bgm:.3f}[abgm];"
+                    "[aspeech][abgm]amix=inputs=2:duration=first[aout]"
+                )
             else:
                 filter_parts.append("[aspeech]acopy[aout]")
 
@@ -840,10 +829,14 @@ class FFmpegService:
             "[vout]",
             "-map",
             "[aout]",
+            "-r",
+            "30",
+            "-t",
+            f"{duration:.3f}",
             "-c:v",
             "libx264",
             "-preset",
-            "fast",
+            "veryfast",
             "-crf",
             str(crf),
             "-profile:v",
@@ -856,7 +849,6 @@ class FFmpegService:
             "192k",
             "-ar",
             "48000",
-            "-shortest",
             "-movflags",
             "+faststart",
             str(output_clip.resolve()),
@@ -923,7 +915,39 @@ class FFmpegService:
                     )
 
                 if _fallback_tier == 1:
-                    logger.warning("Retrying vertical clip render with minimal bulletproof fallback (tier 2).")
+                    logger.warning("Retrying vertical clip render with minimal audio-preserving fallback (tier 2).")
+                    return self.render_vertical_clip(
+                        source_video=source_video,
+                        output_clip=output_clip,
+                        start_time=start_time,
+                        end_time=end_time,
+                        source_width=source_width,
+                        source_height=source_height,
+                        focus_x=focus_x,
+                        ass_subtitle_path=None,
+                        framing_mode=framing_mode,
+                        hook_banner_png=None,
+                        show_voice_wave=False,
+                        show_progress_bar=False,
+                        polish_audio=False,
+                        crf=crf,
+                        watermark_boxes=[],
+                        split_left_x=split_left_x,
+                        split_right_x=split_right_x,
+                        micro_zoom=False,
+                        include_bgm=False,
+                        transition_style="none",
+                        music_preset="none",
+                        music_volume=0.0,
+                        custom_music_path=None,
+                        has_audio=src_has_audio,
+                        allow_delogo=False,
+                        use_sidechain=False,
+                        _fallback_tier=2,
+                    )
+
+                if _fallback_tier == 2 and src_has_audio:
+                    logger.warning("Clip source audio failed; retrying with silent audio track (tier 3).")
                     return self.render_vertical_clip(
                         source_video=source_video,
                         output_clip=output_clip,
@@ -951,7 +975,7 @@ class FFmpegService:
                         has_audio=False,
                         allow_delogo=False,
                         use_sidechain=False,
-                        _fallback_tier=2,
+                        _fallback_tier=3,
                     )
 
                 raise VideoExportError(

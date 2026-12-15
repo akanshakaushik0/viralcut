@@ -674,3 +674,20 @@ def test_ffmpeg_render_tier_fallbacks_and_non_speech_audio(client: TestClient, t
     assert cap.isOpened()
     assert (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) == (1080, 1920)
     cap.release()
+
+    # Audio-bearing video must keep its audio stream cleanly (even when Tier 0 polish falls back)
+    audio_mp4 = _create_sample_landscape_mp4(tmp_path / "with_audio.mp4", duration_sec=4)
+    out_audio_clip = tmp_path / "audio_kept.mp4"
+    svc = FFmpegService()
+    svc.render_vertical_clip(
+        source_video=audio_mp4,
+        output_clip=out_audio_clip,
+        start_time=0.5,
+        end_time=3.5,
+        source_width=1280,
+        source_height=720,
+        framing_mode=FramingMode.FIT_BLUR,
+        include_bgm=True,
+        has_audio=True,
+    )
+    assert out_audio_clip.exists() and svc.has_audio_stream(out_audio_clip) is True
