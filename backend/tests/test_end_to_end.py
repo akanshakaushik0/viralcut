@@ -626,3 +626,51 @@ def test_silent_video_and_separate_audio_mux_pipeline(client: TestClient, tmp_pa
         assert muxed_proj["video_info"]["has_audio"] is True
     finally:
         assert client.delete(f"/api/projects/{muxed_id}").status_code == 200
+
+
+def test_ffmpeg_render_tier_fallbacks_and_non_speech_audio(client: TestClient, tmp_path: Path):
+    from app.models.schemas import FramingMode
+    from app.services.ffmpeg_service import FFmpegService
+
+    ffmpeg = resolve_ffmpeg_executable()
+    silent_mp4 = tmp_path / "no_audio.mp4"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=4:size=1280x720:rate=24",
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(silent_mp4),
+        ],
+        capture_output=True,
+        check=True,
+    )
+
+    # Deliberately claim has_audio=True on a video with no audio stream:
+    # Tier 0 & Tier 1 fail on [0:a], and Tier 2 bulletproof fallback must produce a 1080x1920 clip.
+    out_clip = tmp_path / "fallback_out.mp4"
+    FFmpegService().render_vertical_clip(
+        source_video=silent_mp4,
+        output_clip=out_clip,
+        start_time=0.0,
+        end_time=3.5,
+        source_width=1280,
+        source_height=720,
+        framing_mode=FramingMode.FIT_BLUR,
+        include_bgm=True,
+        has_audio=True,
+    )
+    assert out_clip.exists() and out_clip.stat().st_size > 5000
+    cap = cv2.VideoCapture(str(out_clip))
+    assert cap.isOpened()
+    assert (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) == (1080, 1920)
+    cap.release()

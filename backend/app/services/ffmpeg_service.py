@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import shutil
@@ -167,7 +168,7 @@ def detect_corner_watermarks(video_path: Path) -> List[List[int]]:
             lx2 = min(w - 2, max(p[2] for p in pts) + x0 + pad)
             ly2 = min(h - 2, max(p[3] for p in pts) + y0 + pad)
             bw, bh = lx2 - lx1, ly2 - ly1
-            if 14 <= bw <= int(w * 0.22) and 14 <= bh <= int(h * 0.22):
+            if 14 <= bw <= int(w * 0.22) and 14 <= bh <= int(h * 0.22) and lx1 >= 2 and ly1 >= 2 and lx2 <= w - 2 and ly2 <= h - 2:
                 boxes.append([lx1, ly1, bw, bh])
             if len(boxes) >= 2:
                 break
@@ -264,14 +265,32 @@ def detect_timed_popup_banners(
             x2 = min(w - 2, max(g[1] + g[3] for g in grp) + pad_px)
             y2 = min(h - 2, max(g[2] + g[4] for g in grp) + pad_px)
             bw, bh = x2 - x1, y2 - y1
-            if bw >= 8 and bh >= 8 and x2 < w and y2 < h:
-                result.append((x1, y1, bw, bh, max(0.0, round(t0 - 0.8, 2)), min(dur, round(t1 + 0.9, 2))))
+            pt0 = max(0.0, round(t0 - 0.8, 2))
+            pt1 = min(dur, round(t1 + 0.9, 2))
+            if bw >= 8 and bh >= 8 and x1 >= 2 and y1 >= 2 and x2 <= w - 2 and y2 <= h - 2 and pt1 > pt0 + 0.1:
+                result.append((x1, y1, bw, bh, pt0, pt1))
         return result[:4]
     except Exception as exc:
         logger.debug("Popup banner scan skipped: %s", exc)
         return []
     finally:
         cap.release()
+
+
+def _summarize_ffmpeg_error(stderr: str, max_chars: int = 420) -> str:
+    """Extract actionable FFmpeg error lines rather than trailing filtergraph text."""
+    lines = [ln.strip() for ln in (stderr or "").splitlines() if ln.strip()]
+    important = [
+        ln
+        for ln in lines
+        if any(
+            k in ln.lower()
+            for k in ("error", "invalid", "no such", "unable", "could not", "failed", "unknown")
+        )
+    ]
+    chosen = important[-5:] if important else lines[-6:]
+    summary = " | ".join(chosen)
+    return summary[-max_chars:] if len(summary) > max_chars else summary
 
 
 def resolve_ffmpeg_executable() -> str:
@@ -306,7 +325,8 @@ class FFmpegService:
         try:
             width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
             height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-            fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            raw_fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+            fps = 30.0 if (not raw_fps or math.isnan(raw_fps) or raw_fps <= 0.0 or raw_fps > 240.0) else raw_fps
             frame_count = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
             duration = frame_count / fps if fps > 0 and frame_count > 0 else 0.0
         finally:
@@ -532,6 +552,9 @@ class FFmpegService:
         music_volume: float = 0.28,
         custom_music_path: Optional[Path] = None,
         has_audio: Optional[bool] = None,
+        allow_delogo: bool = True,
+        use_sidechain: bool = True,
+        _fallback_tier: int = 0,
     ) -> Path:
         """
         Render a polished 1080x1920 YouTube Short following viral editing rules:
@@ -614,17 +637,26 @@ class FFmpegService:
 
         src_v_label = "[0:v]"
         delogo_ops: List[str] = []
-        valid_wm = [
-            box for box in (watermark_boxes or [])
-            if len(box) == 4 and box[0] >= 1 and box[1] >= 1 and box[2] >= 4 and box[3] >= 4
-            and box[0] + box[2] < source_width and box[1] + box[3] < source_height
-        ]
-        for bx, by, bw, bh in valid_wm:
-            delogo_ops.append(f"delogo=x={bx}:y={by}:w={bw}:h={bh}")
+        if allow_delogo:
+            valid_wm = [
+                box for box in (watermark_boxes or [])
+                if len(box) == 4 and box[0] >= 2 and box[1] >= 2 and box[2] >= 6 and box[3] >= 6
+                and box[0] + box[2] <= source_width - 2 and box[1] + box[3] <= source_height - 2
+            ]
+            for bx, by, bw, bh in valid_wm:
+                delogo_ops.append(f"delogo=x={bx}:y={by}:w={bw}:h={bh}")
 
-        for px, py, pw, ph, pt0, pt1 in detect_timed_popup_banners(source_video, start_time, end_time):
-            if px >= 1 and py >= 1 and pw >= 4 and ph >= 4 and px + pw < source_width and py + ph < source_height:
-                delogo_ops.append(f"delogo=x={px}:y={py}:w={pw}:h={ph}:enable='between(t,{pt0:.2f},{pt1:.2f})'")
+            for px, py, pw, ph, pt0, pt1 in detect_timed_popup_banners(source_video, start_time, end_time):
+                pt0_c = max(0.0, min(pt0, max(0.0, duration - 0.2)))
+                pt1_c = min(duration, pt1)
+                if (
+                    px >= 2 and py >= 2 and pw >= 6 and ph >= 6
+                    and px + pw <= source_width - 2 and py + ph <= source_height - 2
+                    and pt1_c > pt0_c + 0.1
+                ):
+                    delogo_ops.append(
+                        f"delogo=x={px}:y={py}:w={pw}:h={ph}:enable='between(t,{pt0_c:.2f},{pt1_c:.2f})'"
+                    )
 
         if delogo_ops:
             filter_parts.append(f"[0:v]{','.join(delogo_ops)}[vclean]")
@@ -644,8 +676,8 @@ class FFmpegService:
             fg_h = max(2, int(round(source_height * fit_scale)) - (int(round(source_height * fit_scale)) % 2))
             if zoom_expr != "0":
                 fg_chain = (
-                    f"[fg0]scale=w=trunc({fg_w}*(1+{zoom_expr})/2)*2:"
-                    f"h=trunc({fg_h}*(1+{zoom_expr})/2)*2:eval=frame:flags=lanczos,"
+                    f"[fg0]scale=w=max({fg_w}\\,trunc({fg_w}*(1+{zoom_expr})/2)*2):"
+                    f"h=max({fg_h}\\,trunc({fg_h}*(1+{zoom_expr})/2)*2):eval=frame:flags=lanczos,"
                     f"crop={fg_w}:{fg_h}:(iw-{fg_w})/2:(ih-{fg_h})/2,setsar=1[fg]"
                 )
             else:
@@ -674,8 +706,8 @@ class FFmpegService:
             py = max(0, (source_height - panel_h) // 4)
 
             pulse_tail = (
-                f"scale=w=trunc(1080*(1+{zoom_expr})/2)*2:"
-                f"h=trunc(1920*(1+{zoom_expr})/2)*2:eval=frame:flags=lanczos,"
+                f"scale=w=max(1080\\,trunc(1080*(1+{zoom_expr})/2)*2):"
+                f"h=max(1920\\,trunc(1920*(1+{zoom_expr})/2)*2):eval=frame:flags=lanczos,"
                 "crop=1080:1920:(iw-1080)/2:(ih-1920)/2,setsar=1[vbase]"
                 if zoom_expr != "0"
                 else "setsar=1[vbase]"
@@ -707,8 +739,8 @@ class FFmpegService:
             if zoom_expr != "0":
                 filter_parts.append(
                     f"{src_v_label}crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
-                    f"scale=w=trunc(1080*(1+{zoom_expr})/2)*2:"
-                    f"h=trunc(1920*(1+{zoom_expr})/2)*2:eval=frame:flags=lanczos,"
+                    f"scale=w=max(1080\\,trunc(1080*(1+{zoom_expr})/2)*2):"
+                    f"h=max(1920\\,trunc(1920*(1+{zoom_expr})/2)*2):eval=frame:flags=lanczos,"
                     "crop=1080:1920:(iw-1080)/2:(ih-1920)/2,setsar=1[vbase]"
                 )
             else:
@@ -719,10 +751,10 @@ class FFmpegService:
 
         cur_v = "[vbase]"
 
-        # Live voice waveform visualizer in FIT_BLUR mode (below centered video frame)
+        # Live voice waveform visualizer in FIT_BLUR mode (normalize input audio first)
         if src_has_audio and show_voice_wave and framing_mode == FramingMode.FIT_BLUR:
             filter_parts.append(
-                "[0:a]asplit=2[awave][aenc];"
+                "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[awave][aenc];"
                 "[awave]showwaves=s=880x72:mode=cline:colors=0xA855F7|0x3B82F6:rate=24,format=rgba[waves];"
                 f"{cur_v}[waves]overlay=(W-w)/2:1300:shortest=1[vwave]"
             )
@@ -756,31 +788,45 @@ class FFmpegService:
         # Broadcast voice clarity chain + optional mild background beat
         if not src_has_audio and bgm_idx is not None:
             bgm_vol = max(0.0, min(0.65, music_volume))
-            fade_end_st = max(0.3, duration - 0.25)
+            fade_end_st = max(0.1, duration - 0.25)
+            fade_d = min(0.25, duration * 0.2)
             silent_bgm_vol = min(0.55, max(0.28, bgm_vol + 0.10))
             filter_parts.append(f"{cur_a}anullsink")
             filter_parts.append(
-                f"[{bgm_idx}:a]aresample=48000,aformat=channel_layouts=stereo,"
-                f"volume={silent_bgm_vol:.3f},afade=t=out:st={fade_end_st:.2f}:d=0.25[aout]"
+                f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                f"volume={silent_bgm_vol:.3f},afade=t=out:st={fade_end_st:.2f}:d={fade_d:.2f}[aout]"
             )
         else:
             if src_has_audio and polish_audio:
                 filter_parts.append(
-                    f"{cur_a}highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
-                    "dynaudnorm=f=150:g=15,aresample=48000,aformat=channel_layouts=stereo[aspeech]"
+                    f"{cur_a}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                    "highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,"
+                    "dynaudnorm=f=150:g=15,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aspeech]"
                 )
             else:
-                filter_parts.append(f"{cur_a}aresample=48000,aformat=channel_layouts=stereo[aspeech]")
+                filter_parts.append(
+                    f"{cur_a}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aspeech]"
+                )
 
             if bgm_idx is not None:
                 bgm_vol = max(0.0, min(0.65, music_volume))
-                fade_end_st = max(0.3, duration - 0.25)
-                filter_parts.append(
-                    "[aspeech]asplit=2[sp][sc];"
-                    f"[{bgm_idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
-                    "[abgm][sc]sidechaincompress=threshold=0.08:ratio=1.8:attack=40:release=300[bg_duck];"
-                    f"[sp][bg_duck]amix=inputs=2:duration=first:normalize=0,afade=t=out:st={fade_end_st:.2f}:d=0.25[aout]"
-                )
+                fade_end_st = max(0.1, duration - 0.25)
+                fade_d = min(0.25, duration * 0.2)
+                if use_sidechain:
+                    filter_parts.append(
+                        "[aspeech]asplit=2[sp][sc];"
+                        f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
+                        "[abgm][sc]sidechaincompress=threshold=0.08:ratio=1.8:attack=40:release=300,"
+                        "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[bg_duck];"
+                        f"[sp][bg_duck]amix=inputs=2:duration=first:normalize=0,afade=t=out:st={fade_end_st:.2f}:d={fade_d:.2f}[aout]"
+                    )
+                else:
+                    # Universally compatible mix without sidechaincompress/normalize=0
+                    simple_bgm = min(0.35, max(0.12, bgm_vol * 0.55))
+                    filter_parts.append(
+                        f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={simple_bgm:.3f}[abgm];"
+                        "[aspeech][abgm]amix=inputs=2:duration=first[aout]"
+                    )
             else:
                 filter_parts.append("[aspeech]acopy[aout]")
 
@@ -830,18 +876,54 @@ class FFmpegService:
                 check=False,
             )
             if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size < 5000:
-                err_tail = (proc.stderr or "")[-800:]
-                logger.error("FFmpeg clip render failed: %s", err_tail)
-                err_low = err_tail.lower()
-                if ass_subtitle_path is not None and (
-                    "no such filter: 'ass'" in err_low
-                    or "filter not found" in err_low
+                err_summary = _summarize_ffmpeg_error(proc.stderr or "")
+                logger.error("FFmpeg clip render failed (tier=%d): %s", _fallback_tier, err_summary)
+                err_low = (proc.stderr or "").lower()
+                drop_ass = (
+                    ass_subtitle_path is None
+                    or "no such filter: 'ass'" in err_low
                     or "error initializing filter 'ass'" in err_low
-                ):
-                    logger.warning("FFmpeg build lacks libass; retrying clip render without burned ASS captions.")
-                    tmp_out.unlink(missing_ok=True)
-                    if temp_bgm is not None:
-                        temp_bgm.unlink(missing_ok=True)
+                    or "filter not found" in err_low
+                )
+
+                tmp_out.unlink(missing_ok=True)
+                if temp_bgm is not None:
+                    temp_bgm.unlink(missing_ok=True)
+
+                if _fallback_tier == 0:
+                    logger.warning("Retrying vertical clip render with safe compatibility mode (tier 1).")
+                    return self.render_vertical_clip(
+                        source_video=source_video,
+                        output_clip=output_clip,
+                        start_time=start_time,
+                        end_time=end_time,
+                        source_width=source_width,
+                        source_height=source_height,
+                        focus_x=focus_x,
+                        ass_subtitle_path=None if drop_ass else ass_subtitle_path,
+                        framing_mode=framing_mode,
+                        hook_banner_png=hook_banner_png,
+                        show_voice_wave=False,
+                        show_progress_bar=show_progress_bar,
+                        polish_audio=False,
+                        crf=crf,
+                        watermark_boxes=[],
+                        split_left_x=split_left_x,
+                        split_right_x=split_right_x,
+                        micro_zoom=False,
+                        include_bgm=include_bgm,
+                        transition_style="none",
+                        music_preset=music_preset,
+                        music_volume=music_volume,
+                        custom_music_path=custom_music_path,
+                        has_audio=src_has_audio,
+                        allow_delogo=False,
+                        use_sidechain=False,
+                        _fallback_tier=1,
+                    )
+
+                if _fallback_tier == 1:
+                    logger.warning("Retrying vertical clip render with minimal bulletproof fallback (tier 2).")
                     return self.render_vertical_clip(
                         source_video=source_video,
                         output_clip=output_clip,
@@ -852,25 +934,29 @@ class FFmpegService:
                         focus_x=focus_x,
                         ass_subtitle_path=None,
                         framing_mode=framing_mode,
-                        hook_banner_png=hook_banner_png,
-                        show_voice_wave=show_voice_wave,
-                        show_progress_bar=show_progress_bar,
-                        polish_audio=polish_audio,
+                        hook_banner_png=None,
+                        show_voice_wave=False,
+                        show_progress_bar=False,
+                        polish_audio=False,
                         crf=crf,
-                        watermark_boxes=watermark_boxes,
+                        watermark_boxes=[],
                         split_left_x=split_left_x,
                         split_right_x=split_right_x,
-                        micro_zoom=micro_zoom,
-                        include_bgm=include_bgm,
-                        transition_style=transition_style,
-                        music_preset=music_preset,
-                        music_volume=music_volume,
-                        custom_music_path=custom_music_path,
-                        has_audio=src_has_audio,
+                        micro_zoom=False,
+                        include_bgm=False,
+                        transition_style="none",
+                        music_preset="none",
+                        music_volume=0.0,
+                        custom_music_path=None,
+                        has_audio=False,
+                        allow_delogo=False,
+                        use_sidechain=False,
+                        _fallback_tier=2,
                     )
+
                 raise VideoExportError(
                     "FFmpeg failed while rendering the vertical clip.",
-                    detail=err_tail,
+                    detail=err_summary,
                 )
             os.replace(tmp_out, output_clip)
             return output_clip

@@ -1072,7 +1072,9 @@ class StoryRendererService:
                     "-i",
                     str(music_wav.resolve()),
                     "-filter_complex",
-                    "[0:a]volume=1.0[vo];[1:a]volume=0.22[bgm];[vo][bgm]amix=inputs=2:duration=shortest:normalize=0[aout]",
+                    "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[vo];"
+                    "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.22[bgm];"
+                    "[vo][bgm]amix=inputs=2:duration=shortest[aout]",
                     "-vf",
                     f"ass={ass_path.name}",
                     "-map",
@@ -1118,7 +1120,14 @@ class StoryRendererService:
                     str(final_path.resolve()),
                 ]
 
-            proc = subprocess.run(cmd, cwd=str(ass_path.parent), capture_output=True, text=True, check=False)
+            proc = subprocess.run(
+                cmd, cwd=str(ass_path.parent), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+            )
+            if proc.returncode != 0 or not final_path.exists():
+                cmd_no_ass = [arg for i, arg in enumerate(cmd) if arg != "-vf" and (i == 0 or cmd[i - 1] != "-vf")]
+                proc = subprocess.run(
+                    cmd_no_ass, cwd=str(ass_path.parent), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+                )
             if proc.returncode != 0 or not final_path.exists():
                 raise VideoExportError(f"Story final export failed: {proc.stderr[-600:]}")
 

@@ -421,15 +421,15 @@ class TransformativeClipService:
                 filter_parts.append(f"[vconcat]ass={ass_path.name}[vout]")
 
             filter_parts.append(
-                f"[{vo_idx}:a]highpass=f=80,dynaudnorm=f=150:g=15,aresample=48000,aformat=channel_layouts=stereo,volume=1.0[avo];"
-                f"[{base_idx}:a]highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,dynaudnorm=f=150:g=15,aresample=48000,aformat=channel_layouts=stereo,volume=1.0[amain];"
+                f"[{vo_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,highpass=f=80,dynaudnorm=f=150:g=15,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[avo];"
+                f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,dynaudnorm=f=150:g=15,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[amain];"
                 "[avo][amain]concat=n=2:v=0:a=1[aspeech]"
             )
             speech_src = "[aspeech]"
             if sfx_idx is not None:
                 delay_ms = max(0, int((vo_dur - 0.14) * 1000))
                 filter_parts.append(
-                    f"[{sfx_idx}:a]aresample=48000,aformat=channel_layouts=stereo,adelay={delay_ms}|{delay_ms},volume=0.50[asfx];"
+                    f"[{sfx_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={delay_ms}|{delay_ms},volume=0.50[asfx];"
                     "[aspeech][asfx]amix=inputs=2:duration=first:normalize=0[aspeech_sfx]"
                 )
                 speech_src = "[aspeech_sfx]"
@@ -437,9 +437,10 @@ class TransformativeClipService:
             if bgm_idx is not None:
                 bgm_vol = max(0.0, min(0.65, music_volume))
                 filter_parts.append(
-                    f"{speech_src}asplit=2[sp][sc];"
-                    f"[{bgm_idx}:a]aresample=48000,aformat=channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
-                    "[abgm][sc]sidechaincompress=threshold=0.08:ratio=1.8:attack=40:release=300[bg_duck];"
+                    f"{speech_src}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[sp][sc];"
+                    f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
+                    "[abgm][sc]sidechaincompress=threshold=0.08:ratio=1.8:attack=40:release=300,"
+                    "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[bg_duck];"
                     "[sp][bg_duck]amix=inputs=2:duration=first:normalize=0[aout]"
                 )
             else:
@@ -457,18 +458,18 @@ class TransformativeClipService:
             audio_streams: List[str] = []
             if tf.audio_mode == "royalty_free_replace":
                 if vo_idx is not None:
-                    filter_parts.append(f"[{vo_idx}:a]aresample=48000,volume=1.0[avo]")
+                    filter_parts.append(f"[{vo_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[avo]")
                     audio_streams.append("[avo]")
                 if bgm_idx is not None:
-                    filter_parts.append(f"[{bgm_idx}:a]aresample=48000,volume=0.22[abgm]")
+                    filter_parts.append(f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.22[abgm]")
                     audio_streams.append("[abgm]")
                 if not audio_streams:
-                    filter_parts.append(f"[{base_idx}:a]volume=0.0[aout]")
+                    filter_parts.append(f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.0[aout]")
             else:
-                filter_parts.append(f"[{base_idx}:a]aresample=48000,volume=1.0[aorig]")
+                filter_parts.append(f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[aorig]")
                 audio_streams.append("[aorig]")
                 if bgm_idx is not None:
-                    filter_parts.append(f"[{bgm_idx}:a]aresample=48000,volume=0.08[abgm]")
+                    filter_parts.append(f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.08[abgm]")
                     audio_streams.append("[abgm]")
 
             if len(audio_streams) > 1:
@@ -514,13 +515,83 @@ class TransformativeClipService:
             str(tmp_out.resolve()),
         ]
         proc = subprocess.run(
-            cmd, cwd=str(ass_path.parent), capture_output=True, text=True, check=False
+            cmd, cwd=str(ass_path.parent), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
         )
-        if proc.returncode != 0 or not tmp_out.exists():
-            raise VideoExportError(
-                "FFmpeg failed while applying copyright-safe transformative edits.",
-                detail=(proc.stderr or "")[-600:],
+        if proc.returncode != 0 or not tmp_out.exists() or tmp_out.stat().st_size < 5000:
+            # Safe compatibility fallback: concat/base + simple amix without sidechaincompress/xfade/ass
+            tmp_out.unlink(missing_ok=True)
+            safe_parts: List[str] = []
+            if prepend_intro and intro_idx is not None and vo_idx is not None:
+                safe_parts.append(
+                    f"[{intro_idx}:v]setsar=1[vintro];[{base_idx}:v]setsar=1[vmain];"
+                    "[vintro][vmain]concat=n=2:v=1:a=0[vout]"
+                )
+                safe_parts.append(
+                    f"[{vo_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[avo];"
+                    f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[amain];"
+                    "[avo][amain]concat=n=2:v=0:a=1[aspeech]"
+                )
+                if bgm_idx is not None:
+                    bgm_vol = max(0.0, min(0.35, music_volume * 0.55))
+                    safe_parts.append(
+                        f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
+                        "[aspeech][abgm]amix=inputs=2:duration=first[aout]"
+                    )
+                else:
+                    safe_parts.append("[aspeech]acopy[aout]")
+            else:
+                safe_parts.append(f"[{base_idx}:v]null[vout]")
+                if tf.audio_mode == "royalty_free_replace" and vo_idx is not None:
+                    safe_parts.append(
+                        f"[{vo_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]"
+                    )
+                elif bgm_idx is not None:
+                    safe_parts.append(
+                        f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aorig];"
+                        f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.14[abgm];"
+                        "[aorig][abgm]amix=inputs=2:duration=first[aout]"
+                    )
+                else:
+                    safe_parts.append(
+                        f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aout]"
+                    )
+            safe_cmd = [
+                self.ffmpeg.ffmpeg_exe,
+                "-y",
+                *inputs,
+                "-filter_complex",
+                ";".join(safe_parts),
+                "-map",
+                "[vout]",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "17",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                str(tmp_out.resolve()),
+            ]
+            proc2 = subprocess.run(
+                safe_cmd, cwd=str(ass_path.parent), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
             )
+            if proc2.returncode != 0 or not tmp_out.exists():
+                raise VideoExportError(
+                    "FFmpeg failed while applying copyright-safe transformative edits.",
+                    detail=(proc2.stderr or proc.stderr or "")[-600:],
+                )
 
         os.replace(tmp_out, output_mp4)
         return total_out_dur

@@ -7,7 +7,12 @@ from pathlib import Path
 from typing import Optional
 
 from app.core.config import Settings, get_settings
-from app.core.exceptions import ViralCutError
+from app.core.exceptions import (
+    FFmpegProcessingError,
+    TranscriptionError,
+    VideoExportError,
+    ViralCutError,
+)
 from app.models.schemas import (
     CaptionStyle,
     ClipMetadata,
@@ -80,6 +85,7 @@ class PipelineService:
             # Validate AI key BEFORE expensive transcription so user gets immediate actionable feedback
             ai_provider = get_ai_provider(self.settings)
 
+            highlights = None
             if project.transcript:
                 segments = project.transcript
                 detected_lang = project.detected_language or (
@@ -103,44 +109,53 @@ class PipelineService:
                     language=detected_lang,
                 )
             elif project.video_info.has_audio:
-                # Step 1: Extract audio
-                self._update_stage(
-                    project,
-                    ProcessingStage.EXTRACTING_AUDIO,
-                    15,
-                    "Extracting 16kHz audio track with FFmpeg...",
-                )
-                self.ffmpeg.extract_audio(video_path, audio_path)
+                try:
+                    # Step 1: Extract audio
+                    self._update_stage(
+                        project,
+                        ProcessingStage.EXTRACTING_AUDIO,
+                        15,
+                        "Extracting 16kHz audio track with FFmpeg...",
+                    )
+                    self.ffmpeg.extract_audio(video_path, audio_path)
 
-                # Step 2: Transcribe with Whisper
-                self._update_stage(
-                    project,
-                    ProcessingStage.TRANSCRIBING,
-                    35,
-                    f"Transcribing speech ({project.language}) using Whisper ({self.settings.whisper_model})...",
-                )
-                transcriber = get_transcription_provider(self.settings)
-                segments, detected_lang, full_text = transcriber.transcribe(audio_path, language=project.language)
-                project.transcript = segments
-                project.detected_language = detected_lang
-                project.full_transcript_text = full_text
-                self.storage.save_project(project)
+                    # Step 2: Transcribe with Whisper
+                    self._update_stage(
+                        project,
+                        ProcessingStage.TRANSCRIBING,
+                        35,
+                        f"Transcribing speech ({project.language}) using Whisper ({self.settings.whisper_model})...",
+                    )
+                    transcriber = get_transcription_provider(self.settings)
+                    segments, detected_lang, full_text = transcriber.transcribe(audio_path, language=project.language)
+                    project.transcript = segments
+                    project.detected_language = detected_lang
+                    project.full_transcript_text = full_text
+                    self.storage.save_project(project)
 
-                # Step 3: Analyze transcript with Gemini AI
-                self._update_stage(
-                    project,
-                    ProcessingStage.ANALYZING_HIGHLIGHTS,
-                    55,
-                    f"Analyzing transcript with {ai_provider.provider_name.title()} AI to find {project.target_clips} viral moments...",
-                )
-                highlights = ai_provider.detect_highlights(
-                    segments=segments,
-                    video_duration=project.video_info.duration,
-                    target_clips=project.target_clips,
-                    language=detected_lang,
-                )
-            else:
-                # Video-only / silent file (e.g. .f399.mp4): use visual motion analysis + AI highlights
+                    # Step 3: Analyze transcript with Gemini AI
+                    self._update_stage(
+                        project,
+                        ProcessingStage.ANALYZING_HIGHLIGHTS,
+                        55,
+                        f"Analyzing transcript with {ai_provider.provider_name.title()} AI to find {project.target_clips} viral moments...",
+                    )
+                    highlights = ai_provider.detect_highlights(
+                        segments=segments,
+                        video_duration=project.video_info.duration,
+                        target_clips=project.target_clips,
+                        language=detected_lang,
+                    )
+                except (FFmpegProcessingError, TranscriptionError) as speech_exc:
+                    logger.warning(
+                        "Audio/speech unavailable for %s (%s); falling back to visual AI analysis.",
+                        project_id,
+                        speech_exc.message,
+                    )
+                    highlights = None
+
+            if highlights is None:
+                # Video-only / non-speech audio fallback: visual motion analysis + AI highlights
                 segments = []
                 detected_lang = "en" if project.language == "auto" else project.language
                 project.transcript = []
@@ -152,7 +167,7 @@ class PipelineService:
                     project,
                     ProcessingStage.ANALYZING_HIGHLIGHTS,
                     55,
-                    f"No audio track detected — scanning visual action scenes with {ai_provider.provider_name.title()} AI...",
+                    f"No spoken transcript — scanning visual action scenes with {ai_provider.provider_name.title()} AI...",
                 )
                 candidate_windows = self.ffmpeg.detect_visual_activity_windows(
                     video_path=video_path,
@@ -174,8 +189,12 @@ class PipelineService:
                 project.video_info.watermark_boxes = detect_corner_watermarks(video_path)
 
             project.clips = []
+            last_clip_exc: Optional[ViralCutError] = None
             total = len(highlights)
+            vid_dur = max(1.5, float(project.video_info.duration))
             for idx, moment in enumerate(highlights, start=1):
+                moment.start_time = round(max(0.0, min(float(moment.start_time), max(0.0, vid_dur - 1.5))), 2)
+                moment.end_time = round(min(vid_dur, max(moment.start_time + 1.2, float(moment.end_time))), 2)
                 pct = 60 + int((idx - 1) / max(1, total) * 36)
                 self._update_stage(
                     project,
@@ -248,13 +267,17 @@ class PipelineService:
                         include_bgm=not project.auto_copyright_safe,
                         has_audio=project.video_info.has_audio,
                     )
+                except ViralCutError as clip_exc:
+                    last_clip_exc = clip_exc
+                    logger.warning("Skipping clip %d/%d (%s): %s", idx, total, moment.title, clip_exc.detail or clip_exc.message)
+                    continue
                 finally:
                     if hook_png is not None:
                         hook_png.unlink(missing_ok=True)
 
                 clip_meta = ClipMetadata(
                     id=clip_id,
-                    index=idx,
+                    index=len(project.clips) + 1,
                     title=moment.title,
                     description=moment.description,
                     hashtags=moment.hashtags,
@@ -286,6 +309,9 @@ class PipelineService:
                         logger.warning("Auto copyright-safe polish skipped for clip %s: %s", clip_id, exc)
                 project.clips.append(clip_meta)
                 self.storage.save_project(project)
+
+            if not project.clips:
+                raise last_clip_exc or VideoExportError("FFmpeg failed while rendering all clips.")
 
             # Step 5: Generate Full Ready Short & AI Summary Short
             from app.services.master_shorts_service import MasterShortsService

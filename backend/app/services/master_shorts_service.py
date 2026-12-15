@@ -187,12 +187,12 @@ class MasterShortsService:
         if bgm_wav is not None and bgm_wav.exists():
             inputs.extend(["-i", str(bgm_wav.resolve())])
             filter_complex = (
-                "[1:a]volume=1.0[vo];"
-                "[2:a]volume=0.14[bgm];"
-                "[vo][bgm]amix=inputs=2:duration=first:normalize=0[aout]"
+                "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[vo];"
+                "[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.14[bgm];"
+                "[vo][bgm]amix=inputs=2:duration=first[aout]"
             )
         else:
-            filter_complex = "[1:a]volume=1.0[aout]"
+            filter_complex = "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[aout]"
 
         cmd = [
             self.ffmpeg.ffmpeg_exe,
@@ -225,7 +225,16 @@ class MasterShortsService:
             "+faststart",
             str(output_mp4.resolve()),
         ]
-        proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+        )
+        if proc.returncode != 0 or not output_mp4.exists():
+            # Retry cleanly without ASS subtitle filter if libass is missing
+            cmd_no_ass = [arg for i, arg in enumerate(cmd) if arg != "-vf" and (i == 0 or cmd[i - 1] != "-vf")]
+            cmd_no_ass = [*cmd_no_ass[:-1], "-c:v", "copy", str(output_mp4.resolve())]
+            proc = subprocess.run(
+                cmd_no_ass, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+            )
         if proc.returncode != 0 or not output_mp4.exists():
             raise VideoExportError(
                 "Failed to mix summary voiceover and burn subtitles.",
@@ -364,9 +373,15 @@ class MasterShortsService:
                     "+faststart",
                     str(final_path.resolve()),
                 ]
-                proc = subprocess.run(cmd, cwd=str(ass_path.parent), capture_output=True, text=True, check=False)
+                proc = subprocess.run(
+                    cmd, cwd=str(ass_path.parent), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+                )
                 if proc.returncode != 0 or not final_path.exists():
-                    raise VideoExportError("Failed burning captions on Full Ready Short.", detail=proc.stderr[-500:])
+                    import shutil
+
+                    logger.warning("Full Ready Short ASS burn skipped; copying clean compiled MP4.")
+                    final_path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(raw_concat, final_path)
 
             return MasterShort(
                 id=master_id,
