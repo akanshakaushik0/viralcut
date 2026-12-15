@@ -251,8 +251,8 @@ class MasterShortsService:
         selected = ranked[:4]
         selected.sort(key=lambda c: c.start_time)
 
-        max_total = 58.0
-        per_clip_budget = max(8.0, min(18.0, max_total / max(1, len(selected))))
+        max_total = 39.0
+        per_clip_budget = max(7.0, min(13.0, max_total / max(1, len(selected))))
 
         temp_parts: List[Path] = []
         part_durations: List[float] = []

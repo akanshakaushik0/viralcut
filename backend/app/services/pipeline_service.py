@@ -209,15 +209,18 @@ class PipelineService:
                     clip_end=moment.end_time,
                     keywords=moment.keywords,
                 )
-                # Rule 5: Trim >0.65s leading/trailing silence so clips hook immediately
+                # Rule 5: Trim >0.65s leading/trailing silence so clips hook immediately (keep >= 15s when video allows, max 40s)
+                min_trim_len = 15.0 if vid_dur >= 20.0 else 6.0
                 if raw_segments and raw_segments[0].start > 0.65:
                     lead_trim = round(raw_segments[0].start - 0.15, 2)
-                    if moment.end_time - (moment.start_time + lead_trim) >= 12.0:
+                    if moment.end_time - (moment.start_time + lead_trim) >= min_trim_len:
                         moment.start_time = round(moment.start_time + lead_trim, 2)
                 if raw_segments and (moment.end_time - moment.start_time) - raw_segments[-1].end > 0.85:
                     new_end = round(moment.start_time + raw_segments[-1].end + 0.25, 2)
-                    if new_end - moment.start_time >= 12.0:
+                    if new_end - moment.start_time >= min_trim_len:
                         moment.end_time = new_end
+                if moment.end_time - moment.start_time > 40.0:
+                    moment.end_time = round(moment.start_time + 40.0, 2)
 
                 clip_segments = self.subtitles.slice_segments_for_clip(
                     transcript=segments,

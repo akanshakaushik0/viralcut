@@ -691,3 +691,34 @@ def test_ffmpeg_render_tier_fallbacks_and_non_speech_audio(client: TestClient, t
         has_audio=True,
     )
     assert out_audio_clip.exists() and svc.has_audio_stream(out_audio_clip) is True
+
+    # Duration rule check: clips from long videos stay in 15s..40s range
+    from app.services.ai_analyzer import _snap_to_sentence_boundaries
+
+    long_segs = [TranscriptSegment(id=i + 1, start=i * 5.0, end=(i + 1) * 5.0, text=f"Line {i}") for i in range(24)]
+    long_moments = [
+        HighlightMoment(
+            start_time=5.0,
+            end_time=95.0,
+            viral_score=90,
+            reason_tags=["Storytelling"],
+            hook_summary="Test",
+            title="Long moment capped at 40s",
+            description="Test",
+            hashtags=["#Shorts"],
+            keywords=["line"],
+        ),
+        HighlightMoment(
+            start_time=50.0,
+            end_time=56.0,
+            viral_score=85,
+            reason_tags=["Storytelling"],
+            hook_summary="Test",
+            title="Short moment extended to 15s",
+            description="Test",
+            hashtags=["#Shorts"],
+            keywords=["line"],
+        ),
+    ]
+    snapped = _snap_to_sentence_boundaries(long_moments, long_segs, video_duration=120.0)
+    assert all(15.0 <= (m.end_time - m.start_time) <= 40.0 for m in snapped)

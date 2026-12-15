@@ -424,11 +424,13 @@ class FFmpegService:
         Fast-sample evenly spaced frames across a silent/video-only file to rank
         high-motion / high-scene-change candidate intervals for Shorts generation.
         """
-        clip_len = min(45.0, max(12.0, video_duration / max(1, target_clips)))
-        if video_duration <= clip_len + 2.0:
+        # Target a mix of 15s, 30s, and max 40s Shorts
+        duration_buckets = (15.0, 30.0, 38.0)
+        base_clip_len = min(40.0, max(15.0, video_duration / max(1, target_clips)))
+        if video_duration <= 17.0:
             return [{"start_time": 0.0, "end_time": round(video_duration, 2), "activity_score": 1.0}]
 
-        sample_count = max(16, min(90, int(video_duration / 2.5)))
+        sample_count = max(16, min(60, int(video_duration / 3.0)))
         cap = cv2.VideoCapture(str(video_path))
         scores: List[Tuple[float, float]] = []
         prev_gray = None
@@ -450,21 +452,23 @@ class FFmpegService:
                 cap.release()
 
         if not scores:
-            step = max(clip_len, video_duration / max(1, target_clips))
+            step = max(base_clip_len, video_duration / max(1, target_clips))
             windows: List[Dict[str, float]] = []
             for idx in range(target_clips):
-                st = min(max(0.0, idx * step), max(0.0, video_duration - clip_len))
-                en = min(video_duration, st + clip_len)
+                d_target = min(40.0, duration_buckets[idx % len(duration_buckets)], video_duration)
+                st = min(max(0.0, idx * step), max(0.0, video_duration - d_target))
+                en = min(video_duration, st + d_target)
                 windows.append({"start_time": round(st, 2), "end_time": round(en, 2), "activity_score": 50.0})
             return windows
 
-        # Build non-overlapping candidate windows around peak activity timestamps
+        # Build non-overlapping candidate windows around peak activity timestamps (15s, 30s, max 40s)
         ranked_pts = sorted(scores, key=lambda x: x[1], reverse=True)
         chosen: List[Dict[str, float]] = []
         want = max(target_clips * 2, 10)
         for ts, sc in ranked_pts:
-            st = max(0.0, min(ts - clip_len * 0.35, max(0.0, video_duration - clip_len)))
-            en = min(video_duration, st + clip_len)
+            d_target = min(40.0, duration_buckets[len(chosen) % len(duration_buckets)], video_duration)
+            st = max(0.0, min(ts - d_target * 0.35, max(0.0, video_duration - d_target)))
+            en = min(video_duration, st + d_target)
             if any(not (en <= c["start_time"] + 2.0 or st >= c["end_time"] - 2.0) for c in chosen):
                 continue
             chosen.append({"start_time": round(st, 2), "end_time": round(en, 2), "activity_score": sc})
@@ -473,10 +477,11 @@ class FFmpegService:
 
         # Top up with evenly distributed windows if video had few distinct peaks
         if len(chosen) < target_clips:
-            stride = max(4.0, (video_duration - clip_len) / max(1, target_clips - 1)) if video_duration > clip_len else 0.0
+            stride = max(4.0, (video_duration - base_clip_len) / max(1, target_clips - 1)) if video_duration > base_clip_len else 0.0
             for idx in range(target_clips):
-                st = round(min(idx * stride, max(0.0, video_duration - clip_len)), 2)
-                en = round(min(video_duration, st + clip_len), 2)
+                d_target = min(40.0, duration_buckets[idx % len(duration_buckets)], video_duration)
+                st = round(min(idx * stride, max(0.0, video_duration - d_target)), 2)
+                en = round(min(video_duration, st + d_target), 2)
                 if not any(not (en <= c["start_time"] + 2.0 or st >= c["end_time"] - 2.0) for c in chosen):
                     chosen.append({"start_time": st, "end_time": en, "activity_score": 25.0})
 

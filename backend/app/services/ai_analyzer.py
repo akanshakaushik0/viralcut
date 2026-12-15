@@ -50,12 +50,12 @@ class _StoryPlanDraft(BaseModel):
 
 
 def _build_summary_prompt(transcript_text: str, video_duration: float, language: str) -> str:
-    return f"""You are an expert YouTube Shorts editor creating a crisp 40-55 second AI Summary Video of a {video_duration:.1f}s long-form video.
+    return f"""You are an expert YouTube Shorts editor creating a crisp 25-38 second (MAX 40 seconds) AI Summary Video of a {video_duration:.1f}s long-form video.
 Language for narration: {language}. (If "hi", write natural conversational Hindi/Devanagari; otherwise write crisp engaging English.)
 
 TASK:
-1. Summarize the core message and biggest takeaways of the entire video into 4-5 tight spoken narration beats (total ~90-120 words so it reads aloud in ~45 seconds).
-2. For each beat, pick the most visually relevant timestamp window [visual_start_time, visual_end_time] (each 7-14 seconds long, within 0.0 to {video_duration:.2f}) from the transcript so the video editor can show matching footage while the AI voiceover speaks.
+1. Summarize the core message and biggest takeaways of the entire video into 3-4 tight spoken narration beats (total ~65-90 words so it reads aloud in ~28-38 seconds, never over 40 seconds).
+2. For each beat, pick the most visually relevant timestamp window [visual_start_time, visual_end_time] (each 6-10 seconds long, within 0.0 to {video_duration:.2f}) from the transcript so the video editor can show matching footage while the AI voiceover speaks.
 3. Provide a clear non-clickbait YouTube Shorts title, short description, 4-5 hashtags, and 3-5 keywords.
 
 Return ONLY valid JSON:
@@ -164,8 +164,8 @@ def _build_analysis_prompt(
     target_clips: int,
     language: str,
 ) -> str:
-    min_len = 30.0 if video_duration >= 45.0 else max(8.0, round(video_duration * 0.4, 1))
-    max_len = 60.0 if video_duration >= 65.0 else max(min_len + 5.0, round(video_duration, 1))
+    min_len = 15.0 if video_duration >= 20.0 else max(6.0, round(video_duration * 0.4, 1))
+    max_len = 40.0 if video_duration >= 40.0 else max(min_len + 2.0, round(video_duration, 1))
 
     return f"""You are a senior viral YouTube Shorts producer and content strategist.
 Analyze the timestamped transcript below (total video duration: {video_duration:.2f} seconds, language: {language}).
@@ -183,7 +183,7 @@ Prioritize moments containing:
 6. Compelling storytelling arcs with a clear payoff
 
 STRICT TIMESTAMP & BOUNDARY RULES:
-- Target clip duration: {min_len:.0f}s to {max_len:.0f}s each (never exceed {video_duration:.2f}s).
+- Target clip duration: {min_len:.0f}s to {max_len:.0f}s each (aim for a mix of punchy ~15s, ~30s, and max 40s clips; NEVER exceed {max_len:.0f}s).
 - Start and end timestamps MUST align with natural sentence boundaries from the transcript timestamps.
 - NEVER start mid-sentence or cut off abruptly before a thought completes.
 - Avoid overlapping clips unless the source video is too short to extract distinct segments.
@@ -244,14 +244,21 @@ def _snap_to_sentence_boundaries(
         if abs(best_end_seg.end - end) <= 4.0 and best_end_seg.end > start + 4.0:
             end = best_end_seg.end
 
-        # Enforce 60s max cap while keeping sentence boundary if possible
-        if video_duration >= 45.0 and (end - start) > 62.0:
-            capped_target = start + 58.0
-            candidate_segs = [s for s in segments if start + 30.0 <= s.end <= capped_target]
+        # Enforce 15s min (when video >= 20s) and hard 40s max cap on sentence boundaries
+        if video_duration >= 20.0 and (end - start) < 15.0:
+            ext_candidates = [s for s in segments if start + 15.0 <= s.end <= min(video_duration, start + 38.0)]
+            if ext_candidates:
+                end = ext_candidates[0].end
+            else:
+                end = min(video_duration, start + 30.0)
+
+        if (end - start) > 40.0:
+            capped_target = start + 40.0
+            candidate_segs = [s for s in segments if start + 15.0 <= s.end <= capped_target]
             if candidate_segs:
                 end = candidate_segs[-1].end
             else:
-                end = min(video_duration, start + 60.0)
+                end = min(video_duration, start + 40.0)
 
         m.start_time = round(max(0.0, start), 2)
         m.end_time = round(min(video_duration, end), 2)
@@ -290,7 +297,7 @@ CANDIDATE HIGH-ACTION WINDOWS:
 {windows_txt}
 
 TASK:
-Select the best {target_clips} windows (30-50s each when video allows, or matching the candidate windows) and write:
+Select the best {target_clips} windows (15s, 30s, or MAX 40s each — never exceed 40s per clip) and write:
 - Non-clickbait, high-curiosity YouTube Shorts titles tailored to "{video_title}"
 - Short description, 4-5 hashtags (#Shorts, etc.), 3-5 keywords
 - Crisp hook_summary describing the visual highlight
@@ -301,7 +308,7 @@ Return ONLY valid JSON matching the highlights schema:
   "highlights": [
     {{
       "start_time": 12.0,
-      "end_time": 48.0,
+      "end_time": 42.0,
       "viral_score": 90,
       "reason_tags": ["High Action", "Visual Hook"],
       "hook_summary": "...",
@@ -328,7 +335,9 @@ def _fallback_visual_highlights(
     moments: List[HighlightMoment] = []
     for idx, win in enumerate(selected, start=1):
         st = max(0.0, float(win["start_time"]))
-        en = min(video_duration, max(st + 3.0, float(win["end_time"])))
+        en = min(video_duration, st + 40.0, max(st + 3.0, float(win["end_time"])))
+        if video_duration >= 20.0 and (en - st) < 15.0:
+            en = min(video_duration, st + 15.0)
         moments.append(
             HighlightMoment(
                 start_time=round(st, 2),
@@ -578,7 +587,7 @@ class GeminiAIProvider(BaseAIProvider):
             valid: List[HighlightMoment] = []
             for m in parsed.highlights:
                 m.start_time = round(max(0.0, min(m.start_time, max(0.0, video_duration - 3.0))), 2)
-                m.end_time = round(min(video_duration, max(m.start_time + 3.0, m.end_time)), 2)
+                m.end_time = round(min(video_duration, m.start_time + 40.0, max(m.start_time + 3.0, m.end_time)), 2)
                 if m.end_time - m.start_time >= 3.0:
                     valid.append(m)
             if valid:
@@ -778,6 +787,9 @@ class OpenAIProvider(BaseAIProvider):
         try:
             parsed = _AIHighlightEnvelope.model_validate(self._chat_json(prompt))
             if parsed.highlights:
+                for m in parsed.highlights:
+                    m.start_time = round(max(0.0, min(m.start_time, max(0.0, video_duration - 3.0))), 2)
+                    m.end_time = round(min(video_duration, m.start_time + 40.0, max(m.start_time + 3.0, m.end_time)), 2)
                 return parsed.highlights[:target_clips]
         except Exception as exc:
             logger.warning("OpenAI visual highlight generation fallback triggered: %s", exc)
