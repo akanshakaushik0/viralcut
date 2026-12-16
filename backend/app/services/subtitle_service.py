@@ -151,19 +151,19 @@ class SubtitleService:
         primary_ass = _hex_to_ass_bgr(style.primary_color)
         highlight_ass = _hex_to_ass_bgr(style.highlight_color)
         outline_ass = _hex_to_ass_bgr(style.outline_color)
-        keyword_tint_ass = _hex_to_ass_bgr("#FACC15")  # warm gold accent for keywords
+        keyword_tint_ass = _hex_to_ass_bgr("#22D3EE")  # high-contrast electric cyan for keywords
 
-        # Alignment & vertical margins scaled to canvas height
+        # Alignment & vertical margins scaled to canvas height (above Shorts bottom UI controls)
         is_landscape = canvas_width > canvas_height
         if style.position == CaptionPosition.TOP:
             alignment = 8
-            margin_v = 90 if is_landscape else 240
+            margin_v = 90 if is_landscape else 280
         elif style.position == CaptionPosition.MIDDLE:
             alignment = 5
             margin_v = 20 if is_landscape else 40
         else:
             alignment = 2
-            margin_v = 95 if is_landscape else 300
+            margin_v = 95 if is_landscape else 380
 
         header = "\n".join(
             [
@@ -180,7 +180,7 @@ class SubtitleService:
                 "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
                 "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
                 f"Style: Default,{font_name},{style.font_size},{primary_ass},{highlight_ass},{outline_ass},"
-                f"&H96000000,-1,0,0,0,100,100,0,0,1,5,3,{alignment},70,70,{margin_v},1",
+                f"&HA0000000,-1,0,0,0,100,100,0,0,1,6,3,{alignment},70,70,{margin_v},1",
                 "",
                 "[Events]",
                 "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
@@ -191,17 +191,17 @@ class SubtitleService:
         srt_lines: List[str] = []
         chunk_size = max(2, style.words_per_line)
 
-        # Flatten all words so chunking stays consistent even across short pauses
-        all_words: List[WordTimestamp] = []
+        # Flatten all words and stitch dangling hyphen fragments (e.g. "co-" + "-workers")
+        raw_words: List[WordTimestamp] = []
         for seg in segments:
             if seg.words:
-                all_words.extend(seg.words)
+                raw_words.extend(seg.words)
             else:
                 tokens = [t for t in seg.text.split() if t]
                 if tokens:
                     step = max(0.1, (seg.end - seg.start) / len(tokens))
                     for idx, tok in enumerate(tokens):
-                        all_words.append(
+                        raw_words.append(
                             WordTimestamp(
                                 word=tok,
                                 start=seg.start + idx * step,
@@ -209,9 +209,33 @@ class SubtitleService:
                             )
                         )
 
+        all_words: List[WordTimestamp] = []
+        for w in raw_words:
+            tok = (w.word or "").strip()
+            if not tok:
+                continue
+            if all_words and (tok.startswith("-") or all_words[-1].word.endswith("-")):
+                prev = all_words[-1]
+                joined = f"{prev.word}{tok}" if prev.word.endswith("-") and not tok.startswith("-") else f"{prev.word.rstrip('-')}-{tok.lstrip('-')}"
+                all_words[-1] = WordTimestamp(
+                    word=joined,
+                    start=prev.start,
+                    end=max(prev.end, w.end),
+                    is_keyword=prev.is_keyword or w.is_keyword,
+                )
+            else:
+                all_words.append(w)
+
+        chunks: List[List[WordTimestamp]] = [
+            all_words[i : i + chunk_size] for i in range(0, len(all_words), chunk_size)
+        ]
+        # Avoid a dangling 1-word orphan chunk at the very end (e.g. "-workers")
+        if len(chunks) >= 2 and len(chunks[-1]) == 1 and len(chunks[-2]) >= 2:
+            moved = chunks[-2].pop()
+            chunks[-1].insert(0, moved)
+
         srt_idx = 1
-        for i in range(0, len(all_words), chunk_size):
-            chunk = all_words[i : i + chunk_size]
+        for chunk in chunks:
             if not chunk:
                 continue
 
@@ -239,9 +263,9 @@ class SubtitleService:
                     word_txt = word_obj.word.upper() if style.uppercase else word_obj.word
                     escaped = _escape_ass_text(word_txt)
                     if j == active_idx:
-                        # Highlighted active word with subtle pop scale
+                        # Highlighted active word with punchy pop scale
                         parts.append(
-                            f"{{\\c{highlight_ass}\\fscx110\\fscy110}}{escaped}{{\\c{primary_ass}\\fscx100\\fscy100}}"
+                            f"{{\\c{highlight_ass}\\fscx114\\fscy114}}{escaped}{{\\c{primary_ass}\\fscx100\\fscy100}}"
                         )
                     elif word_obj.is_keyword:
                         parts.append(f"{{\\c{keyword_tint_ass}}}{escaped}{{\\c{primary_ass}}}")

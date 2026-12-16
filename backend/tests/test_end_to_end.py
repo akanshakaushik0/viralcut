@@ -722,3 +722,37 @@ def test_ffmpeg_render_tier_fallbacks_and_non_speech_audio(client: TestClient, t
     ]
     snapped = _snap_to_sentence_boundaries(long_moments, long_segs, video_duration=120.0)
     assert all(15.0 <= (m.end_time - m.start_time) <= 40.0 for m in snapped)
+
+    # Viral caption upgrades: no orphan "-workers" 1-word trailing chunk, bold defaults, and AI proofreading
+    from app.services.ai_analyzer import _apply_proofread_lines
+
+    default_cap = CaptionStyle()
+    assert default_cap.font_size == 78
+    assert default_cap.highlight_color == "#FACC15"
+
+    hyphen_segs = [
+        TranscriptSegment(
+            id=1,
+            start=0.0,
+            end=2.5,
+            text="Doom huts to chala co- -workers",
+            words=[
+                WordTimestamp(word="Doom", start=0.0, end=0.5),
+                WordTimestamp(word="huts", start=0.5, end=0.9),
+                WordTimestamp(word="to", start=0.9, end=1.2),
+                WordTimestamp(word="chala", start=1.2, end=1.7),
+                WordTimestamp(word="co-", start=1.7, end=2.0),
+                WordTimestamp(word="-workers", start=2.0, end=2.5),
+            ],
+        )
+    ]
+    cleaned = _apply_proofread_lines(hyphen_segs, ["Doom hurts T'Challa co-workers"], keywords=["Doom", "T'Challa"])
+    assert "T'Challa" in cleaned[0].text
+    srt_out = tmp_path / "proofread.srt"
+    ass_out = tmp_path / "proofread.ass"
+    SubtitleService().write_ass_and_srt(cleaned, default_cap, ass_out, srt_out)
+    srt_txt = srt_out.read_text(encoding="utf-8")
+    assert "co-workers" in srt_txt
+    # Should not have a lone 1-word trailing cue
+    cues = [b.strip().splitlines()[-1] for b in srt_txt.strip().split("\n\n") if b.strip()]
+    assert all(len(c.split()) >= 2 for c in cues)

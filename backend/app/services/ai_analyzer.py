@@ -19,6 +19,7 @@ from app.models.schemas import (
     SummaryBeat,
     SummaryPlan,
     TranscriptSegment,
+    WordTimestamp,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,10 @@ logger = logging.getLogger(__name__)
 
 class _AIHighlightEnvelope(BaseModel):
     highlights: List[HighlightMoment] = Field(default_factory=list)
+
+
+class _ProofreadLinesEnvelope(BaseModel):
+    lines: List[str] = Field(default_factory=list)
 
 
 class _StorySceneDraft(BaseModel):
@@ -354,6 +359,80 @@ def _fallback_visual_highlights(
     return moments
 
 
+def _build_proofread_prompt(segments: List[TranscriptSegment], context_title: str, language: str) -> str:
+    numbered = "\n".join(f"{i + 1}. {s.text.strip()}" for i, s in enumerate(segments))
+    return f"""Fix Whisper speech-to-text spelling mistakes, misheard proper nouns (character names, movie/game titles, creator names), and punctuation for YouTube Shorts captions.
+Video context: {context_title}
+Language: {language}
+
+RULES:
+- Return the EXACT same number of lines ({len(segments)}) in the exact same order.
+- Only fix clear transcription errors, capitalization, hyphenation, and missing punctuation — do NOT rewrite, summarize, or drop spoken words.
+- Keep each line concise and natural for on-screen Shorts captions.
+
+INPUT LINES:
+{numbered}
+
+Return ONLY valid JSON: {{"lines": ["...", ...]}}
+"""
+
+
+def _apply_proofread_lines(
+    segments: List[TranscriptSegment],
+    corrected_lines: List[str],
+    keywords: Optional[List[str]] = None,
+) -> List[TranscriptSegment]:
+    if not segments or len(corrected_lines) != len(segments):
+        return segments
+
+    kw_set = {k.strip().lower() for k in (keywords or []) if k.strip()}
+    updated: List[TranscriptSegment] = []
+    for seg, raw_line in zip(segments, corrected_lines):
+        clean_line = " ".join((raw_line or "").split()).strip()
+        if not clean_line:
+            updated.append(seg)
+            continue
+
+        new_tokens = clean_line.split()
+        old_words = seg.words
+        if old_words and len(new_tokens) == len(old_words):
+            new_words = [
+                WordTimestamp(
+                    word=tok,
+                    start=ow.start,
+                    end=ow.end,
+                    is_keyword=ow.is_keyword or (re.sub(r"[^\w\u0900-\u097F]", "", tok.lower()) in kw_set),
+                )
+                for tok, ow in zip(new_tokens, old_words)
+            ]
+        elif old_words:
+            t0, t1 = old_words[0].start, old_words[-1].end
+            span = max(0.2, t1 - t0)
+            step = span / max(1, len(new_tokens))
+            new_words = [
+                WordTimestamp(
+                    word=tok,
+                    start=round(t0 + idx * step, 3),
+                    end=round(min(t1, t0 + (idx + 1) * step), 3),
+                    is_keyword=(re.sub(r"[^\w\u0900-\u097F]", "", tok.lower()) in kw_set),
+                )
+                for idx, tok in enumerate(new_tokens)
+            ]
+        else:
+            new_words = []
+
+        updated.append(
+            TranscriptSegment(
+                id=seg.id,
+                start=seg.start,
+                end=seg.end,
+                text=clean_line,
+                words=new_words,
+            )
+        )
+    return updated
+
+
 class BaseAIProvider(ABC):
     """Modular AI provider interface so Gemini, OpenAI, Claude, or local LLMs can be swapped easily."""
 
@@ -408,6 +487,16 @@ class BaseAIProvider(ABC):
     ) -> List[HighlightMoment]:
         """Generate engaging clip metadata for silent/no-audio videos from visual motion windows."""
         return _fallback_visual_highlights(video_title, video_duration, candidate_windows, target_clips)
+
+    def proofread_segments(
+        self,
+        segments: List[TranscriptSegment],
+        context_title: str,
+        language: str,
+        keywords: Optional[List[str]] = None,
+    ) -> List[TranscriptSegment]:
+        """Clean Whisper spelling/proper-noun errors while keeping timestamps aligned."""
+        return segments
 
     @abstractmethod
     def health_check(self) -> str:
@@ -596,6 +685,27 @@ class GeminiAIProvider(BaseAIProvider):
         except Exception as exc:
             logger.warning("Gemini visual highlight generation fallback triggered: %s", exc)
         return _fallback_visual_highlights(video_title, video_duration, candidate_windows, target_clips)
+
+    def proofread_segments(
+        self,
+        segments: List[TranscriptSegment],
+        context_title: str,
+        language: str,
+        keywords: Optional[List[str]] = None,
+    ) -> List[TranscriptSegment]:
+        if not segments or len(segments) > 35:
+            return segments
+        prompt = _build_proofread_prompt(segments, context_title, language)
+        try:
+            response, _ = self._generate_with_fallback(
+                contents=prompt,
+                config=self._json_config(_ProofreadLinesEnvelope, 0.1),
+            )
+            parsed = _ProofreadLinesEnvelope.model_validate(_extract_json_block(response.text or ""))
+            return _apply_proofread_lines(segments, parsed.lines, keywords=keywords)
+        except Exception as exc:
+            logger.debug("Caption proofread skipped cleanly: %s", exc)
+            return segments
 
     def generate_summary_plan(
         self,
@@ -794,6 +904,23 @@ class OpenAIProvider(BaseAIProvider):
         except Exception as exc:
             logger.warning("OpenAI visual highlight generation fallback triggered: %s", exc)
         return _fallback_visual_highlights(video_title, video_duration, candidate_windows, target_clips)
+
+    def proofread_segments(
+        self,
+        segments: List[TranscriptSegment],
+        context_title: str,
+        language: str,
+        keywords: Optional[List[str]] = None,
+    ) -> List[TranscriptSegment]:
+        if not segments or len(segments) > 35:
+            return segments
+        prompt = _build_proofread_prompt(segments, context_title, language)
+        try:
+            parsed = _ProofreadLinesEnvelope.model_validate(self._chat_json(prompt))
+            return _apply_proofread_lines(segments, parsed.lines, keywords=keywords)
+        except Exception as exc:
+            logger.debug("OpenAI caption proofread skipped cleanly: %s", exc)
+            return segments
 
     def generate_summary_plan(
         self,

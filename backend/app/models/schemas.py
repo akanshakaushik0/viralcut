@@ -54,10 +54,10 @@ class TranscriptSegment(BaseModel):
 
 class CaptionStyle(BaseModel):
     font_family: str = "Montserrat"
-    font_size: int = Field(default=66, ge=28, le=120)
+    font_size: int = Field(default=78, ge=28, le=120)
     primary_color: str = "#FFFFFF"
-    highlight_color: str = "#A855F7"
-    outline_color: str = "#09090B"
+    highlight_color: str = "#FACC15"
+    outline_color: str = "#000000"
     position: CaptionPosition = CaptionPosition.BOTTOM
     uppercase: bool = False
     words_per_line: int = Field(default=3, ge=2, le=8)

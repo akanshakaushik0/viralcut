@@ -220,7 +220,12 @@ class PipelineService:
                     if new_end - moment.start_time >= min_trim_len:
                         moment.end_time = new_end
                 if moment.end_time - moment.start_time > 40.0:
-                    moment.end_time = round(moment.start_time + 40.0, 2)
+                    cap_end = round(moment.start_time + 40.0, 2)
+                    if segments:
+                        fit_segs = [s for s in segments if moment.start_time + min_trim_len <= s.end <= cap_end]
+                        if fit_segs:
+                            cap_end = round(fit_segs[-1].end + 0.15, 2)
+                    moment.end_time = min(vid_dur, cap_end)
 
                 clip_segments = self.subtitles.slice_segments_for_clip(
                     transcript=segments,
@@ -228,6 +233,13 @@ class PipelineService:
                     clip_end=moment.end_time,
                     keywords=moment.keywords,
                 )
+                if clip_segments:
+                    clip_segments = ai_provider.proofread_segments(
+                        segments=clip_segments,
+                        context_title=f"{project.name} | {moment.title}",
+                        language=detected_lang,
+                        keywords=moment.keywords,
+                    )
                 default_style = CaptionStyle()
                 ass_filename = f"{project.id}_{clip_id}.ass"
                 ass_path = self.settings.subtitles_dir / ass_filename
@@ -242,15 +254,12 @@ class PipelineService:
 
                 clip_filename = f"{project.id}_{clip_id}.mp4"
                 clip_path = self.settings.clips_dir / clip_filename
-                hook_png = (
-                    create_hook_banner_png(
-                        moment.title,
-                        self.settings.temp_dir / f"{project.id}_{clip_id}_hook.png",
-                        y_pos=132,
-                    )
-                    if smart_mode == FramingMode.FIT_BLUR
-                    else None
+                hook_png = create_hook_banner_png(
+                    moment.title,
+                    self.settings.temp_dir / f"{project.id}_{clip_id}_hook.png",
+                    y_pos=125 if smart_mode == FramingMode.FIT_BLUR else 110,
                 )
+                hook_dur = None if smart_mode == FramingMode.FIT_BLUR else 4.5
                 try:
                     self.ffmpeg.render_vertical_clip(
                         source_video=video_path,
@@ -269,6 +278,7 @@ class PipelineService:
                         micro_zoom=True,
                         include_bgm=not project.auto_copyright_safe,
                         has_audio=project.video_info.has_audio,
+                        hook_duration=hook_dur,
                     )
                 except ViralCutError as clip_exc:
                     last_clip_exc = clip_exc
@@ -500,13 +510,12 @@ class PipelineService:
         new_filename = f"{project.id}_{clip.id}_{uuid.uuid4().hex[:5]}.mp4"
         new_path = self.settings.clips_dir / new_filename
 
-        hook_png = None
-        if clip.framing_mode == FramingMode.FIT_BLUR:
-            hook_png = create_hook_banner_png(
-                clip.title,
-                self.settings.temp_dir / f"{project.id}_{clip.id}_hook.png",
-                y_pos=132,
-            )
+        hook_png = create_hook_banner_png(
+            clip.title,
+            self.settings.temp_dir / f"{project.id}_{clip.id}_hook.png",
+            y_pos=125 if clip.framing_mode == FramingMode.FIT_BLUR else 110,
+        )
+        hook_dur = None if clip.framing_mode == FramingMode.FIT_BLUR else 4.5
         try:
             self.ffmpeg.render_vertical_clip(
                 source_video=video_path,
@@ -529,6 +538,7 @@ class PipelineService:
                 music_volume=clip.music_volume,
                 custom_music_path=self._resolve_custom_music_path(clip),
                 has_audio=project.video_info.has_audio,
+                hook_duration=hook_dur,
             )
             clip.video_filename = new_filename
             if old_filename and old_filename != new_filename:

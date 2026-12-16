@@ -158,8 +158,8 @@ class FaceTrackingService:
         if total_detected == 0:
             return FramingMode.FIT_BLUR, 0.5, 0.25, 0.75
 
-        # Dual speakers across at least ~50% of sampled frames -> 2-cam top/bottom split stack
-        if dual_count >= max(3, int(len(per_frame) * 0.5)):
+        # Dual speakers across at least ~35% of sampled frames -> 2-cam top/bottom split stack
+        if dual_count >= max(2, int(len(per_frame) * 0.35)):
             return (
                 FramingMode.SPLIT_STACK,
                 0.5,
@@ -168,7 +168,7 @@ class FaceTrackingService:
             )
 
         # Solo speaker majority -> full 9:16 close-up centered on dominant face!
-        if solo_count >= max(2, int(len(per_frame) * 0.45)):
+        if solo_count >= max(2, int(len(per_frame) * 0.38)):
             return FramingMode.AUTO, _median(solo_xs, 0.5), 0.25, 0.75
 
         # Mixed camera layout or screen share -> keep 100% uncropped full screen

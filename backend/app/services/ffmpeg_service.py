@@ -51,8 +51,8 @@ def create_hook_banner_png(
 
     canvas = Image.new("RGBA", (1080, 1920), (0, 0, 0, 0))
     draw = ImageDraw.Draw(canvas)
-    font = _get_banner_font(54 if center_vertical else 40)
-    max_text_w = 880 if center_vertical else 820
+    font = _get_banner_font(56 if center_vertical else 46)
+    max_text_w = 900 if center_vertical else 860
     max_lines = 3 if center_vertical else 2
 
     words = clean.split()
@@ -86,9 +86,9 @@ def create_hook_banner_png(
 
     draw.rounded_rectangle(
         (bx1, by1, bx1 + box_w, by1 + box_h),
-        radius=32 if center_vertical else 24,
-        fill=(12, 14, 28, 232),
-        outline=(168, 85, 247, 250),
+        radius=32 if center_vertical else 26,
+        fill=(10, 12, 24, 240),
+        outline=(250, 204, 21, 245) if not center_vertical else (168, 85, 247, 250),
         width=5 if center_vertical else 4,
     )
 
@@ -547,6 +547,7 @@ class FFmpegService:
         music_volume: float = 0.28,
         custom_music_path: Optional[Path] = None,
         has_audio: Optional[bool] = None,
+        hook_duration: Optional[float] = None,
         allow_delogo: bool = True,
         use_sidechain: bool = True,
         _fallback_tier: int = 0,
@@ -668,17 +669,30 @@ class FFmpegService:
             zoom_expr = "0.06*exp(-t*6.5)"
 
         if framing_mode == FramingMode.FIT_BLUR:
-            fit_scale = min(1080.0 / max(1, source_width), 1920.0 / max(1, source_height))
-            fg_w = max(2, int(round(source_width * fit_scale)) - (int(round(source_width * fit_scale)) % 2))
-            fg_h = max(2, int(round(source_height * fit_scale)) - (int(round(source_height * fit_scale)) % 2))
+            # Trim 8% side edges & 3% top/bottom on 16:9 streams to remove live chat/counters and enlarge subjects
+            src_ratio = source_width / max(1, source_height)
+            if src_ratio >= 1.65 and source_width >= 640:
+                stage_w = max(2, int(round(source_width * 0.84)) - (int(round(source_width * 0.84)) % 2))
+                stage_h = max(2, int(round(source_height * 0.94)) - (int(round(source_height * 0.94)) % 2))
+                max_sx = max(0, source_width - stage_w)
+                sx = max(0, min(max_sx, int(round(focus_x * source_width - stage_w / 2.0))))
+                sy = max(0, (source_height - stage_h) // 2)
+                fg_crop_prefix = f"crop={stage_w}:{stage_h}:{sx}:{sy},"
+            else:
+                stage_w, stage_h = source_width, source_height
+                fg_crop_prefix = ""
+
+            fit_scale = min(1080.0 / max(1, stage_w), 1920.0 / max(1, stage_h))
+            fg_w = max(2, int(round(stage_w * fit_scale)) - (int(round(stage_w * fit_scale)) % 2))
+            fg_h = max(2, int(round(stage_h * fit_scale)) - (int(round(stage_h * fit_scale)) % 2))
             if zoom_expr != "0":
                 fg_chain = (
-                    f"[fg0]scale=w=max({fg_w}\\,trunc({fg_w}*(1+{zoom_expr})/2)*2):"
+                    f"[fg0]{fg_crop_prefix}scale=w=max({fg_w}\\,trunc({fg_w}*(1+{zoom_expr})/2)*2):"
                     f"h=max({fg_h}\\,trunc({fg_h}*(1+{zoom_expr})/2)*2):eval=frame:flags=bilinear,"
                     f"crop={fg_w}:{fg_h}:(iw-{fg_w})/2:(ih-{fg_h})/2,setsar=1[fg]"
                 )
             else:
-                fg_chain = f"[fg0]scale={fg_w}:{fg_h}:flags=bilinear,setsar=1[fg]"
+                fg_chain = f"[fg0]{fg_crop_prefix}scale={fg_w}:{fg_h}:flags=bilinear,setsar=1[fg]"
 
             # Blur at 1/4 resolution (270x480) then upscale for ~15x faster CPU rendering
             filter_parts.append(
@@ -686,7 +700,7 @@ class FFmpegService:
                 "[bg0]scale=270:480:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=270:480,"
                 "gblur=sigma=7,eq=brightness=-0.16:saturation=1.12,scale=1080:1920:flags=bilinear,setsar=1[bg];"
                 f"{fg_chain};"
-                "[bg][fg]overlay=(W-w)/2:(H-h)/2-50[vbase]"
+                "[bg][fg]overlay=(W-w)/2:(H-h)/2-20[vbase]"
             )
         elif framing_mode == FramingMode.SPLIT_STACK:
             panel_ratio = 1080.0 / 960.0
@@ -754,8 +768,8 @@ class FFmpegService:
             filter_parts.append(
                 "[0:a]asetpts=PTS-STARTPTS,aresample=48000:async=1:first_pts=0,"
                 "aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[awave][aenc];"
-                "[awave]showwaves=s=880x72:mode=cline:colors=0xA855F7|0x3B82F6:rate=30,format=rgba[waves];"
-                f"{cur_v}[waves]overlay=(W-w)/2:1300[vwave]"
+                "[awave]showwaves=s=880x64:mode=cline:colors=0xFACC15|0xA855F7:rate=30,format=rgba[waves];"
+                f"{cur_v}[waves]overlay=(W-w)/2:1320[vwave]"
             )
             cur_v = "[vwave]"
             cur_a = "[aenc]"
@@ -774,9 +788,15 @@ class FFmpegService:
             )
             cur_v = "[vbar]"
 
-        # Optional top hook banner
+        # Optional top hook banner (timed intro window on AUTO/SPLIT_STACK, full clip on FIT_BLUR)
         if hook_idx is not None:
-            filter_parts.append(f"{cur_v}[{hook_idx}:v]overlay=0:0[vhook]")
+            if hook_duration is not None and hook_duration > 0.2:
+                hd = min(duration, hook_duration)
+                filter_parts.append(
+                    f"{cur_v}[{hook_idx}:v]overlay=0:0:enable='between(t,0,{hd:.2f})'[vhook]"
+                )
+            else:
+                filter_parts.append(f"{cur_v}[{hook_idx}:v]overlay=0:0[vhook]")
             cur_v = "[vhook]"
 
         # Optional ASS word-by-word captions (start immediately with no black frame at t=0)
@@ -914,6 +934,7 @@ class FFmpegService:
                         music_volume=music_volume,
                         custom_music_path=custom_music_path,
                         has_audio=src_has_audio,
+                        hook_duration=hook_duration,
                         allow_delogo=False,
                         use_sidechain=False,
                         _fallback_tier=1,

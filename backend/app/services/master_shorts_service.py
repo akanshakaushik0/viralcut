@@ -20,7 +20,7 @@ from app.models.schemas import (
 from app.services.ai_analyzer import BaseAIProvider
 from app.services.face_tracking_service import FaceTrackingService
 from app.services.ffmpeg_service import FFmpegService
-from app.services.music_service import synthesize_trending_bgm
+from app.services.music_service import synthesize_transition_sfx, synthesize_trending_bgm
 from app.services.subtitle_service import SubtitleService
 from app.services.tts_service import TTSService
 
@@ -47,13 +47,14 @@ class MasterShortsService:
         output_mp4: Path,
         segment_durations: Optional[List[float]] = None,
         crossfade_sec: float = 0.35,
+        add_transition_sfx: bool = False,
     ) -> Path:
         if len(segment_paths) == 1:
             output_mp4.parent.mkdir(parents=True, exist_ok=True)
             output_mp4.write_bytes(segment_paths[0].read_bytes())
             return output_mp4
 
-        # Use smooth FFmpeg xfade + acrossfade transitions when segment durations are known
+        # Use smooth FFmpeg xfade + acrossfade transitions + optional whoosh SFX when segment durations are known
         if (
             segment_durations
             and len(segment_durations) == len(segment_paths)
@@ -63,6 +64,19 @@ class MasterShortsService:
             inputs: List[str] = []
             for p in segment_paths:
                 inputs.extend(["-i", str(p.resolve())])
+
+            sfx_wav: Optional[Path] = None
+            sfx_idx: Optional[int] = None
+            if add_transition_sfx:
+                try:
+                    sfx_wav = self.settings.temp_dir / f"master_sfx_{uuid.uuid4().hex[:6]}.wav"
+                    synthesize_transition_sfx(sfx_wav)
+                    if sfx_wav.exists():
+                        inputs.extend(["-i", str(sfx_wav.resolve())])
+                        sfx_idx = len(segment_paths)
+                except Exception:
+                    sfx_wav = None
+                    sfx_idx = None
 
             filter_parts: List[str] = []
             for idx in range(len(segment_paths)):
@@ -74,8 +88,10 @@ class MasterShortsService:
             cur_v = "[xv0]"
             cur_a = "[xa0]"
             running_dur = segment_durations[0]
+            cut_offsets: List[float] = []
             for idx in range(1, len(segment_paths)):
                 offset = max(0.2, running_dur - crossfade_sec)
+                cut_offsets.append(offset)
                 nxt_v = f"[xvo{idx}]"
                 nxt_a = f"[xao{idx}]"
                 filter_parts.append(
@@ -87,6 +103,21 @@ class MasterShortsService:
                 cur_v = nxt_v
                 cur_a = nxt_a
                 running_dur = offset + segment_durations[idx]
+
+            if sfx_idx is not None and cut_offsets:
+                sfx_labels: List[str] = []
+                if len(cut_offsets) > 1:
+                    split_out = "".join(f"[sfxs{i}]" for i in range(len(cut_offsets)))
+                    filter_parts.append(f"[{sfx_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit={len(cut_offsets)}{split_out}")
+                else:
+                    filter_parts.append(f"[{sfx_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[sfxs0]")
+                for i, cut_t in enumerate(cut_offsets):
+                    delay_ms = max(0, int(round(max(0.0, cut_t - 0.12) * 1000)))
+                    lbl = f"[sfx{i}]"
+                    filter_parts.append(f"[sfxs{i}]adelay={delay_ms}|{delay_ms},volume=0.45{lbl}")
+                    sfx_labels.append(lbl)
+                filter_parts.append(f"{cur_a}{''.join(sfx_labels)}amix=inputs={1 + len(sfx_labels)}:duration=first[aout_sfx]")
+                cur_a = "[aout_sfx]"
 
             cmd = [
                 self.ffmpeg.ffmpeg_exe,
@@ -118,10 +149,14 @@ class MasterShortsService:
                 "+faststart",
                 str(output_mp4.resolve()),
             ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if proc.returncode == 0 and output_mp4.exists() and output_mp4.stat().st_size > 5000:
-                return output_mp4
-            logger.warning("Master xfade fallback to concat: %s", (proc.stderr or "")[-250:])
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+                if proc.returncode == 0 and output_mp4.exists() and output_mp4.stat().st_size > 5000:
+                    return output_mp4
+                logger.warning("Master xfade fallback to concat: %s", (proc.stderr or "")[-250:])
+            finally:
+                if sfx_wav is not None:
+                    sfx_wav.unlink(missing_ok=True)
 
         list_file = self.settings.temp_dir / f"concat_{uuid.uuid4().hex[:8]}.txt"
         lines = [f"file '{p.resolve().as_posix()}'" for p in segment_paths]
@@ -243,16 +278,16 @@ class MasterShortsService:
         return output_mp4
 
     def build_full_ready_short(self, project: ProjectRecord, source_video: Path) -> Optional[MasterShort]:
-        """Build a ready-to-publish ~55s 9:16 compilation Short covering top highlights."""
+        """Build a ready-to-publish <=40s cohesive 9:16 compilation Short with hook banner, BGM, and complete sentences."""
         if not project.clips or not project.video_info:
             return None
 
         ranked = sorted(project.clips, key=lambda c: c.viral_score, reverse=True)
-        selected = ranked[:4]
+        selected = ranked[:3]
         selected.sort(key=lambda c: c.start_time)
 
         max_total = 39.0
-        per_clip_budget = max(7.0, min(13.0, max_total / max(1, len(selected))))
+        per_clip_budget = max(9.0, min(14.5, max_total / max(1, len(selected))))
 
         temp_parts: List[Path] = []
         part_durations: List[float] = []
@@ -262,41 +297,90 @@ class MasterShortsService:
         all_keywords: List[str] = []
         fade_overlap = 0.35
 
+        from app.services.ffmpeg_service import create_hook_banner_png
+
         try:
             for idx, clip in enumerate(selected, start=1):
-                if total_dur >= max_total:
+                if total_dur >= max_total - 4.0:
                     break
-                seg_dur = min(clip.duration, per_clip_budget, max_total - total_dur)
-                if seg_dur < 3.0:
+                remaining_budget = max_total - total_dur
+                raw_target_dur = min(clip.duration, per_clip_budget, remaining_budget)
+                if raw_target_dur < 3.0:
                     continue
                 seg_start = clip.start_time
-                seg_end = round(seg_start + seg_dur, 2)
+                max_seg_end = min(clip.end_time, seg_start + remaining_budget, project.video_info.duration)
+                target_end = min(max_seg_end, seg_start + raw_target_dur)
+
+                # Snap segment cut to a completed sentence so it never stops mid-word (e.g. "-workers")
+                seg_end = round(target_end, 2)
+                if project.transcript:
+                    candidates = [
+                        s
+                        for s in project.transcript
+                        if seg_start + 4.0 <= s.end <= min(max_seg_end, target_end + 1.8)
+                    ]
+                    if candidates:
+                        punct_done = [
+                            s for s in candidates if (s.text or "").strip().endswith((".", "!", "?"))
+                        ]
+                        chosen_seg = punct_done[-1] if punct_done else candidates[-1]
+                        seg_end = round(min(max_seg_end, chosen_seg.end + 0.15), 2)
+
+                seg_dur = round(seg_end - seg_start, 2)
+                if seg_dur < 3.0:
+                    continue
 
                 part_path = self.settings.temp_dir / f"{project.id}_fullpart_{idx}.mp4"
-                focus_x = self.face_tracker.compute_focus_x(
-                    source_video, seg_start, seg_end, framing_mode=FramingMode.AUTO
+                smart_mode, focus_x, left_x, right_x = self.face_tracker.detect_smart_layout(
+                    source_video, seg_start, seg_end
                 )
-                self.ffmpeg.render_vertical_clip(
-                    source_video=source_video,
-                    output_clip=part_path,
-                    start_time=seg_start,
-                    end_time=seg_end,
-                    source_width=project.video_info.width,
-                    source_height=project.video_info.height,
-                    focus_x=focus_x,
-                    ass_subtitle_path=None,
-                    framing_mode=FramingMode.FIT_BLUR,
-                    crf=12,
-                    watermark_boxes=project.video_info.watermark_boxes,
-                    include_bgm=not project.video_info.has_audio,
-                    has_audio=project.video_info.has_audio,
-                )
+                hook_png = None
+                hook_dur = None
+                if idx == 1:
+                    hook_png = create_hook_banner_png(
+                        clip.title,
+                        self.settings.temp_dir / f"{project.id}_full_hook.png",
+                        y_pos=125 if smart_mode == FramingMode.FIT_BLUR else 110,
+                    )
+                    hook_dur = None if smart_mode == FramingMode.FIT_BLUR else min(4.5, seg_dur)
+
+                try:
+                    self.ffmpeg.render_vertical_clip(
+                        source_video=source_video,
+                        output_clip=part_path,
+                        start_time=seg_start,
+                        end_time=seg_end,
+                        source_width=project.video_info.width,
+                        source_height=project.video_info.height,
+                        focus_x=focus_x,
+                        ass_subtitle_path=None,
+                        framing_mode=smart_mode,
+                        hook_banner_png=hook_png,
+                        crf=14,
+                        watermark_boxes=project.video_info.watermark_boxes,
+                        split_left_x=left_x,
+                        split_right_x=right_x,
+                        include_bgm=True,
+                        music_volume=0.18,
+                        has_audio=project.video_info.has_audio,
+                        hook_duration=hook_dur,
+                    )
+                finally:
+                    if hook_png is not None:
+                        hook_png.unlink(missing_ok=True)
+
                 temp_parts.append(part_path)
                 part_durations.append(seg_dur)
 
-                sliced = self.subtitles.slice_segments_for_clip(
-                    project.transcript, seg_start, seg_end, keywords=clip.keywords
-                )
+                if clip.subtitle_segments:
+                    clip_rel_end = round(seg_end - clip.start_time, 3)
+                    sliced = self.subtitles.slice_segments_for_clip(
+                        clip.subtitle_segments, 0.0, clip_rel_end, keywords=clip.keywords
+                    )
+                else:
+                    sliced = self.subtitles.slice_segments_for_clip(
+                        project.transcript, seg_start, seg_end, keywords=clip.keywords
+                    )
                 for s in sliced:
                     shifted_words = [
                         WordTimestamp(
@@ -330,6 +414,7 @@ class MasterShortsService:
                 raw_concat,
                 segment_durations=part_durations,
                 crossfade_sec=fade_overlap,
+                add_transition_sfx=True,
             )
 
             master_id = f"master_full_{uuid.uuid4().hex[:6]}"
@@ -360,9 +445,9 @@ class MasterShortsService:
                     "-c:v",
                     "libx264",
                     "-preset",
-                    "fast",
+                    "veryfast",
                     "-crf",
-                    "17",
+                    "20",
                     "-profile:v",
                     "high",
                     "-pix_fmt",
