@@ -836,10 +836,12 @@ class FFmpegService:
 
             if bgm_idx is not None:
                 bgm_vol = max(0.0, min(0.65, music_volume))
-                simple_bgm = min(0.32, max(0.12, bgm_vol * 0.55))
+                # Since amix attenuates each input by 1/2, boost speech 1.8x (~0.90) and keep BGM soft (~0.07)
+                simple_bgm = max(0.0, min(0.30, bgm_vol * 0.48))
                 filter_parts.append(
+                    "[aspeech]volume=1.80[aspeech_up];"
                     f"[{bgm_idx}:a]asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={simple_bgm:.3f}[abgm];"
-                    "[aspeech][abgm]amix=inputs=2:duration=first[aout]"
+                    "[aspeech_up][abgm]amix=inputs=2:duration=first[aout]"
                 )
             else:
                 filter_parts.append("[aspeech]acopy[aout]")

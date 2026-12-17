@@ -222,7 +222,7 @@ class MasterShortsService:
         if bgm_wav is not None and bgm_wav.exists():
             inputs.extend(["-i", str(bgm_wav.resolve())])
             filter_complex = (
-                "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[vo];"
+                "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.80[vo];"
                 "[2:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.14[bgm];"
                 "[vo][bgm]amix=inputs=2:duration=first[aout]"
             )

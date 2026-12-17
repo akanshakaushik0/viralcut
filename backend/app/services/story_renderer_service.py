@@ -1072,8 +1072,8 @@ class StoryRendererService:
                     "-i",
                     str(music_wav.resolve()),
                     "-filter_complex",
-                    "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[vo];"
-                    "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.22[bgm];"
+                    "[0:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.50[vo];"
+                    "[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.14[bgm];"
                     "[vo][bgm]amix=inputs=2:duration=shortest[aout]",
                     "-vf",
                     f"ass={ass_path.name}",

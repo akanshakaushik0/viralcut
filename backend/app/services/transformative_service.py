@@ -421,25 +421,26 @@ class TransformativeClipService:
                 filter_parts.append(f"[vconcat]ass={ass_path.name}[vout]")
 
             filter_parts.append(
-                f"[{vo_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,highpass=f=80,dynaudnorm=f=150:g=15,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[avo];"
-                f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,dynaudnorm=f=150:g=15,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[amain];"
+                f"[{vo_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,highpass=f=80,dynaudnorm=f=150:g=15,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.15[avo];"
+                f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=120,dynaudnorm=f=150:g=15,aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.15[amain];"
                 "[avo][amain]concat=n=2:v=0:a=1[aspeech]"
             )
             speech_src = "[aspeech]"
             if sfx_idx is not None:
                 delay_ms = max(0, int((vo_dur - 0.14) * 1000))
                 filter_parts.append(
-                    f"[{sfx_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={delay_ms}|{delay_ms},volume=0.50[asfx];"
+                    f"[{sfx_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,adelay={delay_ms}|{delay_ms},volume=0.35[asfx];"
                     "[aspeech][asfx]amix=inputs=2:duration=first:normalize=0[aspeech_sfx]"
                 )
                 speech_src = "[aspeech_sfx]"
 
             if bgm_idx is not None:
-                bgm_vol = max(0.0, min(0.65, music_volume))
+                # Keep BGM clearly underneath speech (~7-8% default) so dialogue is never drowned out
+                bgm_vol = max(0.0, min(0.18, music_volume * 0.25))
                 filter_parts.append(
                     f"{speech_src}aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit=2[sp][sc];"
                     f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
-                    "[abgm][sc]sidechaincompress=threshold=0.08:ratio=1.8:attack=40:release=300,"
+                    "[abgm][sc]sidechaincompress=threshold=0.06:ratio=2.4:attack=25:release=350,"
                     "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[bg_duck];"
                     "[sp][bg_duck]amix=inputs=2:duration=first:normalize=0[aout]"
                 )
@@ -458,18 +459,18 @@ class TransformativeClipService:
             audio_streams: List[str] = []
             if tf.audio_mode == "royalty_free_replace":
                 if vo_idx is not None:
-                    filter_parts.append(f"[{vo_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[avo]")
+                    filter_parts.append(f"[{vo_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.15[avo]")
                     audio_streams.append("[avo]")
                 if bgm_idx is not None:
-                    filter_parts.append(f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.22[abgm]")
+                    filter_parts.append(f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.08[abgm]")
                     audio_streams.append("[abgm]")
                 if not audio_streams:
                     filter_parts.append(f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.0[aout]")
             else:
-                filter_parts.append(f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.0[aorig]")
+                filter_parts.append(f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.15[aorig]")
                 audio_streams.append("[aorig]")
                 if bgm_idx is not None:
-                    filter_parts.append(f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.08[abgm]")
+                    filter_parts.append(f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.06[abgm]")
                     audio_streams.append("[abgm]")
 
             if len(audio_streams) > 1:
@@ -532,10 +533,11 @@ class TransformativeClipService:
                     "[avo][amain]concat=n=2:v=0:a=1[aspeech]"
                 )
                 if bgm_idx is not None:
-                    bgm_vol = max(0.0, min(0.35, music_volume * 0.55))
+                    bgm_vol = max(0.0, min(0.28, music_volume * 0.45))
                     safe_parts.append(
+                        "[aspeech]volume=1.80[aspeech_up];"
                         f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume={bgm_vol:.3f}[abgm];"
-                        "[aspeech][abgm]amix=inputs=2:duration=first[aout]"
+                        "[aspeech_up][abgm]amix=inputs=2:duration=first[aout]"
                     )
                 else:
                     safe_parts.append("[aspeech]acopy[aout]")
@@ -547,8 +549,8 @@ class TransformativeClipService:
                     )
                 elif bgm_idx is not None:
                     safe_parts.append(
-                        f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[aorig];"
-                        f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.14[abgm];"
+                        f"[{base_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.80[aorig];"
+                        f"[{bgm_idx}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=0.12[abgm];"
                         "[aorig][abgm]amix=inputs=2:duration=first[aout]"
                     )
                 else:
